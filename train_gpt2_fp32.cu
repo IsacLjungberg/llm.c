@@ -32,6 +32,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 #include "llmc/tokenizer.h"
 // defines: dataloader_init, dataloader_reset, dataloader_next_batch, dataloader_free
 #include "llmc/dataloader.h"
+#include <cuda_fp16.h>
 
 // ----------------------------------------------------------------------------
 // CUDA utils
@@ -61,6 +62,9 @@ void cublasCheck(cublasStatus_t status, const char *file, int line)
 
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
+
+static half* activation_to_FP16_buffer = NULL;
+static half* weights_to_FP16_buffer = NULL;
 
 namespace cg = cooperative_groups;
 
@@ -614,6 +618,16 @@ __device__ void st_vec(float* address, float4 val) {
     *reinterpret_cast<float4*>(address) = val;
 }
 
+//convert to half precision
+__global__ void convert_to_FP16(half* out, const float* in, int n){
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= n) {
+		return;
+	}
+
+    out[i] = __float2half(in[i]);
+}
+
 __global__ void __launch_bounds__(16*16, 2) matmul_forward_kernel4(float* out,
                                                                    const float* inp, const float* weight, const float* bias,
                                                                    int C, int OC) {
@@ -721,6 +735,22 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
+void matmul_forward_precision_optimization(float* out,
+                    const float* inp, const float* weight, const float* bias,
+                    int B, int T, int C, int OC){
+    
+    int convert_block_size = 256;
+    dim3 blockDim(convert_block_size);
+
+    dim3 gridDimInpConvert(CEIL_DIV(B * T * C, convert_block_size));
+    convert_to_FP16<<<gridDimInpConvert, blockDim>>>(activation_to_FP16_buffer, inp, B * T * C);
+
+    dim3 gridDimWeightConvert(CEIL_DIV(OC * C, convert_block_size));
+    convert_to_FP16<<<gridDimWeightConvert, blockDim>>>(weights_to_FP16_buffer, weight, OC * C);
+    
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel 1 is the most naive matmul kernel
 void matmul_forward(float* out,
                     const float* inp, const float* weight, const float* bias,
@@ -733,6 +763,8 @@ void matmul_forward(float* out,
     dim3 blockDim(sqrt_block_size, sqrt_block_size);
     matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
     cudaCheck(cudaGetLastError());
+
+    matmul_forward_precision_optimization(out, inp, weight, bias, B, T, C, OC);
 }
 
 void attention_forward(float* out, float* qkvr, float* att,
@@ -1211,6 +1243,11 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         cudaCheck(cudaMalloc((void**)&model->inputs, B * T * sizeof(int)));
         cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
         cudaCheck(cudaMallocHost((void**)&model->cpu_losses, B * T * sizeof(float)));
+
+        //FP16 conversion buffer allocations
+        cudaCheck(cudaMalloc((void**)&activation_to_FP16_buffer, B * T * 4 * C * sizeof(half)));
+        cudaCheck(cudaMalloc((void**)&weights_to_FP16_buffer, Vp * C * sizeof(half)));
+
     } else {
         // validate B,T is consistent with how we've allocated the memory before
         // in principle we could get more clever here in the future, for now this is safest
@@ -1467,6 +1504,8 @@ void gpt2_free(GPT2 *model) {
     cudaCheck(cudaFree(model->grads_acts_memory));
     cudaCheck(cudaFree(model->inputs));
     cudaCheck(cudaFree(model->targets));
+    cudaCheck(cudaFree(activation_to_FP16_buffer));
+    cudaCheck(cudaFree(weights_to_FP16_buffer));
     cudaFreeHost(model->cpu_losses);
 }
 
