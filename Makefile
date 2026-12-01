@@ -25,6 +25,11 @@ NVCC_CUDNN =
 # By default we don't build with cudnn because it blows up compile time from a few seconds to ~minute
 USE_CUDNN ?= 0
 
+# Use the FP16 tensor-core matmul_forward in train_gpt2_fp32.cu
+ifeq ($(USE_TENSOR), 1)
+  NVCC_FLAGS += -DUSE_TENSOR_MATMUL
+endif
+
 # We will place .o files in the `build` directory (create it if it doesn't exist)
 BUILD_DIR = build
 ifeq ($(OS), Windows_NT)
