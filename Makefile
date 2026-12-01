@@ -26,8 +26,14 @@ NVCC_CUDNN =
 USE_CUDNN ?= 0
 
 # Use the FP16 tensor-core matmul_forward in train_gpt2_fp32.cu
+#   USE_TENSOR=0 (default): original FP32 kernel
+#   USE_TENSOR=1: WMMA kernel, fragments loaded straight from global memory
+#   USE_TENSOR=2: WMMA kernel with shared-memory tiling
 ifeq ($(USE_TENSOR), 1)
   NVCC_FLAGS += -DUSE_TENSOR_MATMUL
+endif
+ifeq ($(USE_TENSOR), 2)
+  NVCC_FLAGS += -DUSE_TENSOR_MATMUL -DUSE_TENSOR_SHARED
 endif
 
 # We will place .o files in the `build` directory (create it if it doesn't exist)

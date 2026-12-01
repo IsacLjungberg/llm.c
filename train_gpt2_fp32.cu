@@ -906,8 +906,14 @@ void layernorm_forward(float* out, float* mean, float* rstd,
 
         dim3 gridDimCalculate(CEIL_DIV(B * T, 32), CEIL_DIV(OC, 32));
         dim3 blockDimCalculate(128);
-        matmul_forward_kernel4_mixed_precision_tensor_shared_memory<<<gridDimCalculate, blockDimCalculate>>>
-            (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
+
+        #ifdef USE_TENSOR_SHARED
+            matmul_forward_kernel4_mixed_precision_tensor_shared_memory<<<gridDimCalculate, blockDimCalculate>>>
+                (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
+        #else
+            matmul_forward_kernel4_mixed_precision_tensor<<<gridDimCalculate, blockDimCalculate>>>
+                (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
+        #endif
 
         cudaCheck(cudaGetLastError());
     }
@@ -1799,7 +1805,9 @@ int main(int argc, char *argv[]) {
     printf("+-----------------------+----------------------------------------------------+\n");
     printf("| Parameter             | Value                                              |\n");
     printf("+-----------------------+----------------------------------------------------+\n");
-    #ifdef USE_TENSOR_MATMUL
+    #if defined(USE_TENSOR_SHARED)
+        printf("| matmul_forward        | %-50s |\n", "FP16 tensor cores (WMMA), shared memory tiling");
+    #elif defined(USE_TENSOR_MATMUL)
         printf("| matmul_forward        | %-50s |\n", "FP16 tensor cores (WMMA)");
     #else
         printf("| matmul_forward        | %-50s |\n", "FP32 original kernel, no tensor");
