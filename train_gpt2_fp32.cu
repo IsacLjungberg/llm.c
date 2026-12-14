@@ -817,15 +817,16 @@ __device__ void st_vec(float* address, float4 val) {
         nvcuda::wmma::fill_fragment(acc, 0.0f);
 
         for(int i = 0; i < C / 64; i++){
-            
             //shared value loading loop
-            for(int k = 0; k < 16; k++){
+            // we pretend our half values are much larger int4 values (each has 16 bytes i.e. 8 half values)
+            // for copying
+            for(int k = 0; k < 2; k++){
                 int slotToLoadIndex = threadIdx.x + k * 128;
-                shared_inp[slotToLoadIndex / 64][slotToLoadIndex % 64] = 
-                    *(inp + blockFirstDataRow * C + i * 64 + (slotToLoadIndex / 64) * C + (slotToLoadIndex % 64));
+                *(( int4*) &shared_inp[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
+                    *(( const int4* ) (inp + blockFirstDataRow * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
 
-                shared_weights[slotToLoadIndex / 64][slotToLoadIndex % 64] = 
-                    *(weight + blockFirstDataColumn * C + i * 64 + (slotToLoadIndex / 64) * C + (slotToLoadIndex % 64));
+                *(( int4*) &shared_weights[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
+                    *(( const int4* )(weight + blockFirstDataColumn * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
             }
 
             __syncthreads();
