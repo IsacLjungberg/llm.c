@@ -35,6 +35,10 @@ endif
 ifeq ($(USE_TENSOR), 2)
   NVCC_FLAGS += -DUSE_TENSOR_MATMUL -DUSE_TENSOR_SHARED
 endif
+#   USE_TENSOR=3: WMMA kernel with shared-memory tiling, 64-wide K steps
+ifeq ($(USE_TENSOR), 3)
+  NVCC_FLAGS += -DUSE_TENSOR_MATMUL -DUSE_TENSOR_SHARED_IMPROVED
+endif
 
 # We will place .o files in the `build` directory (create it if it doesn't exist)
 BUILD_DIR = build
