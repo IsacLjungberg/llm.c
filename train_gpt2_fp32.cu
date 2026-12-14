@@ -793,8 +793,8 @@ __device__ void st_vec(float* address, float4 val) {
 
         int laneIndex   = threadIdx.x % 32;
 
-        __shared__ __align__(32) half shared_inp[32][64];
-        __shared__ __align__(32) half shared_weights[32][64];
+        __shared__ __align__(32) half shared_inp[32][72];
+        __shared__ __align__(32) half shared_weights[32][72];
 
         //Each warp works on one 16 by 16 tile of the output matrix
 
@@ -834,13 +834,13 @@ __device__ void st_vec(float* address, float4 val) {
                 //Our position in inp
                 half* inpDataPos = &shared_inp[warpPosInBlockX * 16][k*16];
 
-                nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, 64);
+                nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, 72);
 
                 //Our position in weight. The values we add are structured the same because
                 // we are computing W^T, but what we have stored in memory is just W
                 const half* wDataPos = &shared_weights[warpPosInBlockY * 16][k*16];
 
-                nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, 64);
+                nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, 72);
 
                 nvcuda::wmma::mma_sync(acc, inpFrag, wFrag, acc);
             }
