@@ -25,6 +25,21 @@ NVCC_CUDNN =
 # By default we don't build with cudnn because it blows up compile time from a few seconds to ~minute
 USE_CUDNN ?= 0
 
+# Use the FP16 tensor-core matmul_forward in train_gpt2_fp32.cu
+#   USE_TENSOR=0 (default): original FP32 kernel
+#   USE_TENSOR=1: WMMA kernel, fragments loaded straight from global memory
+#   USE_TENSOR=2: WMMA kernel with shared-memory tiling
+ifeq ($(USE_TENSOR), 1)
+  NVCC_FLAGS += -DUSE_TENSOR_MATMUL
+endif
+ifeq ($(USE_TENSOR), 2)
+  NVCC_FLAGS += -DUSE_TENSOR_MATMUL -DUSE_TENSOR_SHARED
+endif
+#   USE_TENSOR=3: WMMA kernel with shared-memory tiling, 64-wide K steps
+ifeq ($(USE_TENSOR), 3)
+  NVCC_FLAGS += -DUSE_TENSOR_MATMUL -DUSE_TENSOR_SHARED_IMPROVED
+endif
+
 # We will place .o files in the `build` directory (create it if it doesn't exist)
 BUILD_DIR = build
 ifeq ($(OS), Windows_NT)
