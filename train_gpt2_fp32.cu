@@ -64,10 +64,8 @@ void cublasCheck(cublasStatus_t status, const char *file, int line)
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
 
-#ifdef USE_TENSOR_MATMUL
-    static half* activation_to_FP16_buffer = NULL;
-    static half* weights_to_FP16_buffer = NULL;
-#endif
+static half* activation_to_FP16_buffer = NULL;
+static half* weights_to_FP16_buffer = NULL;
 
 namespace cg = cooperative_groups;
 
@@ -621,323 +619,160 @@ __device__ void st_vec(float* address, float4 val) {
     *reinterpret_cast<float4*>(address) = val;
 }
 
-#ifdef USE_TENSOR_MATMUL
-    //convert to half precision
-    __global__ void convert_to_FP16(half* out, const float* in, int n){
-        int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i >= n) {
-            return;
-        }
 
-        out[i] = __float2half(in[i]);
+//convert to half precision
+__global__ void convert_to_FP16(half* out, const float* in, int n){
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
     }
-#endif
 
-#ifdef USE_TENSOR_MATMUL
-    __global__ void matmul_forward_kernel4_mixed_precision_tensor(float* out,
-                                                                    const half* inp, const half* weight, const float* bias,
-                                                                    int C, int OC) {
+    out[i] = __float2half(in[i]);
+}
+
+
+__global__ void matmul_forward_kernel4_mixed_precision_tensor(float* out,
+                                                                const half* inp, const half* weight, const float* bias,
+                                                                int C, int OC) {
+    //we need the position of the warp in the 2D output matrix
+    // and the index of the thread in the 1D block
+    int warpPosX   = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
+    int warpPosY   = blockIdx.y * 2 + (threadIdx.x / 64);
+
+    int laneIndex   = threadIdx.x % 32;
+
+    //Each warp works on one 16 by 16 tile of the output matrix
+
+    //defines what ROW of inp we care about
+    int warpFirstDataRow = warpPosX * 16;
+
+    //defines what COLUMN of W^T we care about
+    int warpFirstDataColumn = warpPosY * 16;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> inpFrag;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> wFrag;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
+
+    nvcuda::wmma::fill_fragment(acc, 0.0f);
+
+    for(int i = 0; i < C / 16; i++){
+        //Our position in inp
+        const half* inpDataPos = inp + warpFirstDataRow * C + i * 16;
+
+        nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, C);
+
+        //Our position in weight. The values we add are structured the same because
+        // we are computing W^T, but what we have stored in memory is just W
+        const half* wDataPos = weight + warpFirstDataColumn * C + i * 16;
+
+        nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, C);
+
+        nvcuda::wmma::mma_sync(acc, inpFrag, wFrag, acc);
+    }
+
+    float* outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
+
+    nvcuda::wmma::store_matrix_sync(outDataPos, acc, OC, nvcuda::wmma::mem_row_major);
+
+    __syncwarp();
+
+    if(bias != NULL){
+        float* laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
+        const float* biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
         
-        //we need the position of the warp in the 2D output matrix
-        // and the index of the thread in the 1D block
-        int warpPosX   = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
-        int warpPosY   = blockIdx.y * 2 + (threadIdx.x / 64);
-
-        int laneIndex   = threadIdx.x % 32;
-
-        //Each warp works on one 16 by 16 tile of the output matrix
-
-        //defines what ROW of inp we care about
-        int warpFirstDataRow = warpPosX * 16;
-
-        //defines what COLUMN of W^T we care about
-        int warpFirstDataColumn = warpPosY * 16;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> inpFrag;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> wFrag;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
-
-        nvcuda::wmma::fill_fragment(acc, 0.0f);
-
-        for(int i = 0; i < C / 16; i++){
-            //Our position in inp
-            const half* inpDataPos = inp + warpFirstDataRow * C + i * 16;
-
-            nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, C);
-
-            //Our position in weight. The values we add are structured the same because
-            // we are computing W^T, but what we have stored in memory is just W
-            const half* wDataPos = weight + warpFirstDataColumn * C + i * 16;
-
-            nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, C);
-
-            nvcuda::wmma::mma_sync(acc, inpFrag, wFrag, acc);
-        }
-
-        float* outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
-
-        nvcuda::wmma::store_matrix_sync(outDataPos, acc, OC, nvcuda::wmma::mem_row_major);
-
-        __syncwarp();
-
-        if(bias != NULL){
-            float* laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
-            const float* biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
-            
-            for(int i = 0; i < 8; i++){
-                *(laneStart + i) += *(biasStart + i);
-            }
-        }
-    }
-#endif
-
-#ifdef USE_TENSOR_MATMUL
-    __global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory(float* out,
-                                                                    const half* inp, const half* weight, const float* bias,
-                                                                    int C, int OC) {
-        
-        //we need the position of the warp in the 2D output matrix
-        // and the index of the thread in the 1D block
-        int warpPosX   = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
-        int warpPosY   = blockIdx.y * 2 + (threadIdx.x / 64);
-
-        int warpPosInBlockX = warpPosX % 2;
-        int warpPosInBlockY = warpPosY % 2;
-
-        int laneIndex   = threadIdx.x % 32;
-
-        __shared__ __align__(32) half shared_inp[32][16];
-        __shared__ __align__(32) half shared_weights[32][16];
-
-        //Each warp works on one 16 by 16 tile of the output matrix
-
-        //defines what ROW of inp we care about
-        int warpFirstDataRow = warpPosX * 16;
-
-        //defines what COLUMN of W^T we care about
-        int warpFirstDataColumn = warpPosY * 16;
-
-        int blockFirstDataRow = blockIdx.x * 32;
-
-        int blockFirstDataColumn = blockIdx.y * 32;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> inpFrag;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> wFrag;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
-
-        nvcuda::wmma::fill_fragment(acc, 0.0f);
-
-        for(int i = 0; i < C / 16; i++){
-            
-            //shared value loading loop
-            for(int k = 0; k < 4; k++){
-                int slotToLoadIndex = threadIdx.x + k * 128;
-                shared_inp[slotToLoadIndex / 16][slotToLoadIndex % 16] = 
-                    *(inp + blockFirstDataRow * C + i * 16 + (slotToLoadIndex / 16) * C + (slotToLoadIndex % 16));
-
-                shared_weights[slotToLoadIndex / 16][slotToLoadIndex % 16] = 
-                    *(weight + blockFirstDataColumn * C + i * 16 + (slotToLoadIndex / 16) * C + (slotToLoadIndex % 16));
-            }
-
-            __syncthreads();
-
-            //Our position in inp
-            half* inpDataPos = &shared_inp[warpPosInBlockX * 16][0];
-
-            nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, 16);
-
-            //Our position in weight. The values we add are structured the same because
-            // we are computing W^T, but what we have stored in memory is just W
-            const half* wDataPos = &shared_weights[warpPosInBlockY * 16][0];
-
-            nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, 16);
-
-            nvcuda::wmma::mma_sync(acc, inpFrag, wFrag, acc);
-
-            __syncthreads();
-        }
-
-        float* outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
-
-        nvcuda::wmma::store_matrix_sync(outDataPos, acc, OC, nvcuda::wmma::mem_row_major);
-
-        __syncwarp();
-
-        if(bias != NULL){
-            float* laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
-            const float* biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
-            
-            for(int i = 0; i < 8; i++){
-                *(laneStart + i) += *(biasStart + i);
-            }
-        }
-    }
-#endif
-
-#ifdef USE_TENSOR_MATMUL
-    __global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved(float* out,
-                                                                    const half* inp, const half* weight, const float* bias,
-                                                                    int C, int OC) {
-        
-        //we need the position of the warp in the 2D output matrix
-        // and the index of the thread in the 1D block
-        int warpPosX   = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
-        int warpPosY   = blockIdx.y * 2 + (threadIdx.x / 64);
-
-        int warpPosInBlockX = warpPosX % 2;
-        int warpPosInBlockY = warpPosY % 2;
-
-        int laneIndex   = threadIdx.x % 32;
-
-        __shared__ __align__(32) half shared_inp[32][72];
-        __shared__ __align__(32) half shared_weights[32][72];
-
-        //Each warp works on one 16 by 16 tile of the output matrix
-
-        //defines what ROW of inp we care about
-        int warpFirstDataRow = warpPosX * 16;
-
-        //defines what COLUMN of W^T we care about
-        int warpFirstDataColumn = warpPosY * 16;
-
-        int blockFirstDataRow = blockIdx.x * 32;
-
-        int blockFirstDataColumn = blockIdx.y * 32;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> inpFrag;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> wFrag;
-
-        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
-
-        nvcuda::wmma::fill_fragment(acc, 0.0f);
-
-        for(int i = 0; i < C / 64; i++){
-            //shared value loading loop
-            // we pretend our half values are much larger int4 values (each has 16 bytes i.e. 8 half values)
-            // for copying
-            for(int k = 0; k < 2; k++){
-                int slotToLoadIndex = threadIdx.x + k * 128;
-                *(( int4*) &shared_inp[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
-                    *(( const int4* ) (inp + blockFirstDataRow * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
-
-                *(( int4*) &shared_weights[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
-                    *(( const int4* )(weight + blockFirstDataColumn * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
-            }
-
-            __syncthreads();
-
-            for(int k = 0; k < 4; k++){
-                //Our position in inp
-                half* inpDataPos = &shared_inp[warpPosInBlockX * 16][k*16];
-
-                nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, 72);
-
-                //Our position in weight. The values we add are structured the same because
-                // we are computing W^T, but what we have stored in memory is just W
-                const half* wDataPos = &shared_weights[warpPosInBlockY * 16][k*16];
-
-                nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, 72);
-
-                nvcuda::wmma::mma_sync(acc, inpFrag, wFrag, acc);
-            }
-
-            __syncthreads();
-        }
-
-        float* outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
-
-        nvcuda::wmma::store_matrix_sync(outDataPos, acc, OC, nvcuda::wmma::mem_row_major);
-
-        __syncwarp();
-
-        if(bias != NULL){
-            float* laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
-            const float* biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
-            
-            for(int i = 0; i < 8; i++){
-                *(laneStart + i) += *(biasStart + i);
-            }
-        }
-    }
-#endif
-
-__global__ void __launch_bounds__(16*16, 2) matmul_forward_kernel4(float* out,
-                                                                   const float* inp, const float* weight, const float* bias,
-                                                                   int C, int OC) {
-    // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
-    // inp is (B,T,C), weight is (OC, C), bias is (OC)
-    // each thread handles 8x8 elements; each block 128 by 128 elements.
-    int oc = 8*(blockIdx.y * blockDim.y + threadIdx.y);
-
-    // buffers to cache chunks of the input matrices
-    __shared__ float lhs_s[128][32];
-    __shared__ float rhs_s[128][32];
-
-    // adjust our pointers for the current block
-    inp += 128 * blockIdx.x * C;
-    weight += 128 * blockIdx.y * C;
-    out += 128 * blockIdx.x * OC + 128 * blockIdx.y;
-
-    float vals[8][8] = {};
-    if(bias != NULL) {
-        for (int i = 0; i < 8; i++) {
-            for (int j = 0; j < 8; j += 4) {
-                float4 b = ld_vec(bias + oc + j);
-                vals[i][j+0] = b.x;
-                vals[i][j+1] = b.y;
-                vals[i][j+2] = b.z;
-                vals[i][j+3] = b.w;
-            }
-        }
-    }
-
-    int si_start = 4*(16 * threadIdx.y + threadIdx.x);
-    for (int so = 0; so < C; so += 32) {
-        __syncthreads();
-        int xmod8 = threadIdx.x % 8;
-        int xby8 = threadIdx.x / 8;
-        int xo = 4 * xmod8;
-        for(int y = 2 * threadIdx.y + xby8; y < 128; y += 32) {
-            st_vec(&lhs_s[y][xo], ld_vec(inp + y * C + so + xo));
-            st_vec(&rhs_s[y][xo], ld_vec(weight + y * C + so + xo));
-        }
-        __syncthreads();
-
-        for (int si = si_start; si < si_start + 32; si += 4) {
-            float4 rhs[8];
-            for (int u = 0; u < 8; ++u) {
-                rhs[u] = ld_vec(&rhs_s[u + 8 * threadIdx.y][si % 32]);
-            }
-
-            for (int ii = 0; ii < 8; ++ii) {
-                float4 lhs = ld_vec(&lhs_s[ii + 8 * threadIdx.x][si % 32]);
-                for (int ji = 0; ji < 8; ++ji) {
-                    vals[ii][ji] += lhs.x * rhs[ji].x;
-                    vals[ii][ji] += lhs.y * rhs[ji].y;
-                    vals[ii][ji] += lhs.z * rhs[ji].z;
-                    vals[ii][ji] += lhs.w * rhs[ji].w;
-                }
-            }
-        }
-    }
-
-    for (int i = 0; i < 8; ++i) {
-        for (int j = 0; j < 8; j += 4) {
-            float4 result;
-            result.x = vals[i][j + 0];
-            result.y = vals[i][j + 1];
-            result.z = vals[i][j + 2];
-            result.w = vals[i][j + 3];
-            st_vec(out + (8*threadIdx.x+i) * OC + 8*threadIdx.y + j, result);
+        for(int i = 0; i < 8; i++){
+            *(laneStart + i) += *(biasStart + i);
         }
     }
 }
 
+__global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved(float* out,
+                                                                const half* inp, const half* weight, const float* bias,
+                                                                int C, int OC) {
+    
+    //we need the position of the warp in the 2D output matrix
+    // and the index of the thread in the 1D block
+    int warpPosX   = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
+    int warpPosY   = blockIdx.y * 2 + (threadIdx.x / 64);
+
+    int warpPosInBlockX = warpPosX % 2;
+    int warpPosInBlockY = warpPosY % 2;
+
+    int laneIndex   = threadIdx.x % 32;
+
+    __shared__ __align__(32) half shared_inp[32][72];
+    __shared__ __align__(32) half shared_weights[32][72];
+
+    //Each warp works on one 16 by 16 tile of the output matrix
+
+    //defines what ROW of inp we care about
+    int warpFirstDataRow = warpPosX * 16;
+
+    //defines what COLUMN of W^T we care about
+    int warpFirstDataColumn = warpPosY * 16;
+
+    int blockFirstDataRow = blockIdx.x * 32;
+
+    int blockFirstDataColumn = blockIdx.y * 32;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> inpFrag;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, half, nvcuda::wmma::col_major> wFrag;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> acc;
+
+    nvcuda::wmma::fill_fragment(acc, 0.0f);
+
+    for(int i = 0; i < C / 64; i++){
+        //shared value loading loop
+        // we pretend our half values are much larger int4 values (each has 16 bytes i.e. 8 half values)
+        // for copying
+        for(int k = 0; k < 2; k++){
+            int slotToLoadIndex = threadIdx.x + k * 128;
+            *(( int4*) &shared_inp[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
+                *(( const int4* ) (inp + blockFirstDataRow * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
+
+            *(( int4*) &shared_weights[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
+                *(( const int4* )(weight + blockFirstDataColumn * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
+        }
+
+        __syncthreads();
+
+        for(int k = 0; k < 4; k++){
+            //Our position in inp
+            half* inpDataPos = &shared_inp[warpPosInBlockX * 16][k*16];
+
+            nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, 72);
+
+            //Our position in weight. The values we add are structured the same because
+            // we are computing W^T, but what we have stored in memory is just W
+            const half* wDataPos = &shared_weights[warpPosInBlockY * 16][k*16];
+
+            nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, 72);
+
+            nvcuda::wmma::mma_sync(acc, inpFrag, wFrag, acc);
+        }
+
+        __syncthreads();
+    }
+
+    float* outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
+
+    nvcuda::wmma::store_matrix_sync(outDataPos, acc, OC, nvcuda::wmma::mem_row_major);
+
+    __syncwarp();
+
+    if(bias != NULL){
+        float* laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
+        const float* biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
+        
+        for(int i = 0; i < 8; i++){
+            *(laneStart + i) += *(biasStart + i);
+        }
+    }
+}
 
 // ----------------------------------------------------------------------------
 // kernel launchers
@@ -973,59 +808,31 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
-#ifdef USE_TENSOR_MATMUL
-    void matmul_forward_precision_optimization(float* out,
-                        const float* inp, const float* weight, const float* bias,
-                        int B, int T, int C, int OC){
-        
-        int convert_block_size = 256;
-        dim3 blockDimConvert(convert_block_size);
-
-        dim3 gridDimInpConvert(CEIL_DIV(B * T * C, convert_block_size));
-        convert_to_FP16<<<gridDimInpConvert, blockDimConvert>>>(activation_to_FP16_buffer, inp, B * T * C);
-
-        dim3 gridDimWeightConvert(CEIL_DIV(OC * C, convert_block_size));
-        convert_to_FP16<<<gridDimWeightConvert, blockDimConvert>>>(weights_to_FP16_buffer, weight, OC * C);
-        
-        cudaCheck(cudaGetLastError());
-
-        //the kernel arranges the output matrix as blocks with 4 warps in each, where each warp has dimensions
-        // 16 x 16 and 32 lanes (these numbers are given by the specification of the WMMA functions)
-
-        dim3 gridDimCalculate(CEIL_DIV(B * T, 32), CEIL_DIV(OC, 32));
-        dim3 blockDimCalculate(128);
-
-        #ifdef USE_TENSOR_SHARED_IMPROVED
-            matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved<<<gridDimCalculate, blockDimCalculate>>>
-                (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
-        #elif defined(USE_TENSOR_SHARED)
-            matmul_forward_kernel4_mixed_precision_tensor_shared_memory<<<gridDimCalculate, blockDimCalculate>>>
-                (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
-        #else
-            matmul_forward_kernel4_mixed_precision_tensor<<<gridDimCalculate, blockDimCalculate>>>
-                (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
-        #endif
-
-        cudaCheck(cudaGetLastError());
-    }
-#endif
-
-// kernel 1 is the most naive matmul kernel
-void matmul_forward(float* out,
+void matmul_forward_precision_optimization(float* out,
                     const float* inp, const float* weight, const float* bias,
-                    int B, int T, int C, int OC) {
-    #ifdef USE_TENSOR_MATMUL
-        matmul_forward_precision_optimization(out, inp, weight, bias, B, T, C, OC);
-    #else
-        // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
-        // inp is (B,T,C), weight is (OC, C), bias is (OC)
-        int sqrt_block_size = 16;
+                    int B, int T, int C, int OC){
+    
+    int convert_block_size = 256;
+    dim3 blockDimConvert(convert_block_size);
 
-        dim3 gridDim(CEIL_DIV(B * T, 8*sqrt_block_size), CEIL_DIV(OC, 8*sqrt_block_size));
-        dim3 blockDim(sqrt_block_size, sqrt_block_size);
-        matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
-        cudaCheck(cudaGetLastError());
-    #endif
+    dim3 gridDimInpConvert(CEIL_DIV(B * T * C, convert_block_size));
+    convert_to_FP16<<<gridDimInpConvert, blockDimConvert>>>(activation_to_FP16_buffer, inp, B * T * C);
+
+    dim3 gridDimWeightConvert(CEIL_DIV(OC * C, convert_block_size));
+    convert_to_FP16<<<gridDimWeightConvert, blockDimConvert>>>(weights_to_FP16_buffer, weight, OC * C);
+    
+    cudaCheck(cudaGetLastError());
+
+    //the kernel arranges the output matrix as blocks with 4 warps in each, where each warp has dimensions
+    // 16 x 16 and 32 lanes (these numbers are given by the specification of the WMMA functions)
+
+    dim3 gridDimCalculate(CEIL_DIV(B * T, 32), CEIL_DIV(OC, 32));
+    dim3 blockDimCalculate(128);
+
+    matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved<<<gridDimCalculate, blockDimCalculate>>>
+            (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
+
+    cudaCheck(cudaGetLastError());
 }
 
 void attention_forward(float* out, float* qkvr, float* att,
@@ -1505,11 +1312,9 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
         cudaCheck(cudaMallocHost((void**)&model->cpu_losses, B * T * sizeof(float)));
 
-        #ifdef USE_TENSOR_MATMUL
-            //FP16 conversion buffer allocations
-            cudaCheck(cudaMalloc((void**)&activation_to_FP16_buffer, B * T * 4 * C * sizeof(half)));
-            cudaCheck(cudaMalloc((void**)&weights_to_FP16_buffer, Vp * C * sizeof(half)));
-        #endif
+        //FP16 conversion buffer allocations
+        cudaCheck(cudaMalloc((void**)&activation_to_FP16_buffer, B * T * 4 * C * sizeof(half)));
+        cudaCheck(cudaMalloc((void**)&weights_to_FP16_buffer, Vp * C * sizeof(half)));
 
     } else {
         // validate B,T is consistent with how we've allocated the memory before
@@ -1767,10 +1572,8 @@ void gpt2_free(GPT2 *model) {
     cudaCheck(cudaFree(model->grads_acts_memory));
     cudaCheck(cudaFree(model->inputs));
     cudaCheck(cudaFree(model->targets));
-    #ifdef USE_TENSOR_MATMUL
-        cudaCheck(cudaFree(activation_to_FP16_buffer));
-        cudaCheck(cudaFree(weights_to_FP16_buffer));
-    #endif
+    cudaCheck(cudaFree(activation_to_FP16_buffer));
+    cudaCheck(cudaFree(weights_to_FP16_buffer));
     cudaFreeHost(model->cpu_losses);
 }
 
@@ -1896,15 +1699,7 @@ int main(int argc, char *argv[]) {
     printf("+-----------------------+----------------------------------------------------+\n");
     printf("| Parameter             | Value                                              |\n");
     printf("+-----------------------+----------------------------------------------------+\n");
-    #if defined(USE_TENSOR_SHARED_IMPROVED)
-        printf("| matmul_forward        | %-50s |\n", "FP16 tensor cores (WMMA), shared memory, 64-wide K");
-    #elif defined(USE_TENSOR_SHARED)
-        printf("| matmul_forward        | %-50s |\n", "FP16 tensor cores (WMMA), shared memory tiling");
-    #elif defined(USE_TENSOR_MATMUL)
-        printf("| matmul_forward        | %-50s |\n", "FP16 tensor cores (WMMA)");
-    #else
-        printf("| matmul_forward        | %-50s |\n", "FP32 original kernel, no tensor");
-    #endif
+    printf("| matmul_forward        | %-50s |\n", "FP16 tensor cores (WMMA), shared memory, 64-wide K");
     printf("| train data pattern    | %-50s |\n", train_data_pattern);
     printf("| val data pattern      | %-50s |\n", val_data_pattern);
     printf("| output log file       | %-50s |\n", output_log_file == NULL ? "NULL" : output_log_file);
