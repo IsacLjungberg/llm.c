@@ -39,52 +39,61 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 // CUDA utils
 
 // convenience macro for calculating grid/block dimensions for kernels
-#define CEIL_DIV(M, N) (((M) + (N)-1) / (N))
+#define CEIL_DIV(M, N) (((M) + (N) - 1) / (N))
 
 // CUDA error checking
-void cudaCheck(cudaError_t error, const char *file, int line) {
-  if (error != cudaSuccess) {
-    printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line,
-           cudaGetErrorString(error));
-    exit(EXIT_FAILURE);
-  }
+void cudaCheck(cudaError_t error, const char *file, int line)
+{
+    if (error != cudaSuccess)
+    {
+        printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line,
+               cudaGetErrorString(error));
+        exit(EXIT_FAILURE);
+    }
 };
 #define cudaCheck(err) (cudaCheck(err, __FILE__, __LINE__))
 
 // cuBLAS error checking
 void cublasCheck(cublasStatus_t status, const char *file, int line)
 {
-    if (status != CUBLAS_STATUS_SUCCESS) {
+    if (status != CUBLAS_STATUS_SUCCESS)
+    {
         printf("[cuBLAS ERROR]: %d %s %d\n", status, file, line);
         exit(EXIT_FAILURE);
     }
 }
-#define cublasCheck(status) { cublasCheck((status), __FILE__, __LINE__); }
+#define cublasCheck(status)                        \
+    {                                              \
+        cublasCheck((status), __FILE__, __LINE__); \
+    }
 
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
 
-static half* activation_to_FP16_buffer = NULL;
-static half* weights_to_FP16_buffer = NULL;
+static half *activation_to_FP16_buffer = NULL;
+static half *weights_to_FP16_buffer = NULL;
 
 namespace cg = cooperative_groups;
 
 // ----------------------------------------------------------------------------
 // all the kernels
 
-__device__ inline float4 add_float4(const float4& a, const float4& b) {
+__device__ inline float4 add_float4(const float4 &a, const float4 &b)
+{
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 
 // use of float4 leads to using 128-bit LDG / STG instructions in SASS,
 // very helpful in memory-bound kernels like encoder_forward
-__global__ void encoder_forward_kernel3(float4* out,
-                               const int* inp, const float4* wte, const float4* wpe,
-                               int B, int T, int C) {
+__global__ void encoder_forward_kernel3(float4 *out,
+                                        const int *inp, const float4 *wte, const float4 *wpe,
+                                        int B, int T, int C)
+{
     int C4 = C / 4;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int N = B * T * C4;
-    if (idx < N) {
+    if (idx < N)
+    {
         int bt = idx / C4;
         int b = bt / T;
         int t = bt % T;
@@ -95,13 +104,15 @@ __global__ void encoder_forward_kernel3(float4* out,
 }
 
 // really bad naive kernel with atomicAdd
-__global__ void encoder_backward_kernel(float* dwte, float* dwpe,
-                                        const float* dout, const int* inp,
-                                        int B, int T, int C) {
+__global__ void encoder_backward_kernel(float *dwte, float *dwpe,
+                                        const float *dout, const int *inp,
+                                        int B, int T, int C)
+{
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int N = B * T * C;
 
-    if (idx < N) {
+    if (idx < N)
+    {
         int bt = idx / C;
         int b = bt / T;
         int t = bt % T;
@@ -109,70 +120,79 @@ __global__ void encoder_backward_kernel(float* dwte, float* dwpe,
 
         int ix = inp[b * T + t];
 
-        const float* dout_btc = dout + b * T * C + t * C + c;
-        float* dwte_ix = dwte + ix * C + c;
-        float* dwpe_tc = dwpe + t * C + c;
+        const float *dout_btc = dout + b * T * C + t * C + c;
+        float *dwte_ix = dwte + ix * C + c;
+        float *dwpe_tc = dwpe + t * C + c;
 
         atomicAdd(dwte_ix, *dout_btc);
         atomicAdd(dwpe_tc, *dout_btc);
     }
 }
 
-__global__ void layernorm_forward_kernel3(float* __restrict__ out, float* __restrict__ mean, float* __restrict__ rstd,
-                                    const float*  __restrict__ inp, const float*  __restrict__ weight,
-                                    const float* __restrict__ bias, int N, int C) {
+__global__ void layernorm_forward_kernel3(float *__restrict__ out, float *__restrict__ mean, float *__restrict__ rstd,
+                                          const float *__restrict__ inp, const float *__restrict__ weight,
+                                          const float *__restrict__ bias, int N, int C)
+{
     cg::thread_block block = cg::this_thread_block();
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
     int idx = blockIdx.x * warp.meta_group_size() + warp.meta_group_rank();
-    if(idx >= N) {
+    if (idx >= N)
+    {
         return;
     }
 
     // the row of input that this group of threads is responsible for
-    const float* x = inp + idx * C;
+    const float *x = inp + idx * C;
 
     // mean
     float sum = 0.0f;
-    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+    for (int i = warp.thread_rank(); i < C; i += warp.size())
+    {
         sum += x[i];
     }
     sum = cg::reduce(warp, sum, cg::plus<float>{});
     float m = sum / C;
-    if(warp.thread_rank() == 0 && mean != nullptr) {
+    if (warp.thread_rank() == 0 && mean != nullptr)
+    {
         __stcs(mean + idx, m);
     }
 
     // rstd
     sum = 0.0f;
-    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+    for (int i = warp.thread_rank(); i < C; i += warp.size())
+    {
         float diff = x[i] - m;
         sum += diff * diff;
     }
     sum = cg::reduce(warp, sum, cg::plus<float>{});
     float s = rsqrtf(sum / C + 1e-5f);
-    if(warp.thread_rank() == 0 && rstd != nullptr) {
+    if (warp.thread_rank() == 0 && rstd != nullptr)
+    {
         __stcs(rstd + idx, s);
     }
 
     // final normalization and scaling by weight/bias
-    float* o = out + idx * C;
-    for (int c = warp.thread_rank(); c < C; c += warp.size()) {
+    float *o = out + idx * C;
+    for (int c = warp.thread_rank(); c < C; c += warp.size())
+    {
         // load and store using the .cs "streaming" hint to the compiler,
         // indicating that this data will not be reused soon, and can be streamed through the caches
         // this allows the threads to get more cache-hits for the (shared) weight and bias parameters
-        float n = s * (__ldcs(x+c) - m);
-        __stcs(o+c, n * weight[c] + bias[c]);
+        float n = s * (__ldcs(x + c) - m);
+        __stcs(o + c, n * weight[c] + bias[c]);
     }
 }
 
-__global__ void permute_kernel(float* q, float* k, float* v,
-                               const float* inp,
-                               int B, int N, int NH, int d) {
+__global__ void permute_kernel(float *q, float *k, float *v,
+                               const float *inp,
+                               int B, int N, int NH, int d)
+{
     // okay so now, this kernel wants Q,K,V to all be of shape (B, NH, N, d)
     // but instead, we have a single tensor QKV (inp) of shape (B, N, 3, NH, d)
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     // Q[b][nh_][n][d_] = inp[b][n][0][nh_][d_]
-    if (idx < B * NH * N * d) {
+    if (idx < B * NH * N * d)
+    {
         int b = idx / (NH * N * d);
         int rest = idx % (NH * N * d);
         int nh_ = rest / (N * d);
@@ -186,11 +206,13 @@ __global__ void permute_kernel(float* q, float* k, float* v,
     }
 }
 
-__global__ void permute_kernel_backward(float* dinp,
-                                        const float* dq, const float* dk, const float* dv,
-                                        int B, int N, int NH, int d) {
+__global__ void permute_kernel_backward(float *dinp,
+                                        const float *dq, const float *dk, const float *dv,
+                                        int B, int N, int NH, int d)
+{
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < B * NH * N * d) {
+    if (idx < B * NH * N * d)
+    {
         int b = idx / (NH * N * d);
         int rest = idx % (NH * N * d);
         int nh_ = rest / (N * d);
@@ -205,11 +227,13 @@ __global__ void permute_kernel_backward(float* dinp,
     }
 }
 
-__global__ void unpermute_kernel(float* inp, float *out, int B, int N, int NH, int d) {
-   // out has shape (B, nh, N, d) but we need to unpermute it to (B, N, nh, d)
+__global__ void unpermute_kernel(float *inp, float *out, int B, int N, int NH, int d)
+{
+    // out has shape (B, nh, N, d) but we need to unpermute it to (B, N, nh, d)
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     // out[b][n][nh_][d_] <- inp[b][nh_][n][d_]
-    if (idx < B * NH * N * d) {
+    if (idx < B * NH * N * d)
+    {
         int b = idx / (NH * N * d);
         int rest = idx % (NH * N * d);
         int nh_ = rest / (N * d);
@@ -221,9 +245,11 @@ __global__ void unpermute_kernel(float* inp, float *out, int B, int N, int NH, i
     }
 }
 
-__global__ void unpermute_kernel_backward(float* dinp, const float *dout, int B, int N, int NH, int d) {
+__global__ void unpermute_kernel_backward(float *dinp, const float *dout, int B, int N, int NH, int d)
+{
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < B * NH * N * d) {
+    if (idx < B * NH * N * d)
+    {
         int b = idx / (NH * N * d);
         int rest = idx % (NH * N * d);
         int nh_ = rest / (N * d);
@@ -235,20 +261,23 @@ __global__ void unpermute_kernel_backward(float* dinp, const float *dout, int B,
     }
 }
 
-__device__ float& vec_at(float4& vec, int index) {
-    return reinterpret_cast<float*>(&vec)[index];
+__device__ float &vec_at(float4 &vec, int index)
+{
+    return reinterpret_cast<float *>(&vec)[index];
 }
 
-__device__ float vec_at(const float4& vec, int index) {
-    return reinterpret_cast<const float*>(&vec)[index];
+__device__ float vec_at(const float4 &vec, int index)
+{
+    return reinterpret_cast<const float *>(&vec)[index];
 }
 
-__global__ void softmax_forward_kernel5(float* out, float inv_temperature, const float* inp, int N, int T) {
+__global__ void softmax_forward_kernel5(float *out, float inv_temperature, const float *inp, int N, int T)
+{
     // inp, out shape: (N, T, T), where N = B * NH
     // fuses the multiplication by scale inside attention
     // directly autoregressive, so we only compute the lower triangular part
     // uses the online softmax algorithm
-    assert(T % 4  == 0);
+    assert(T % 4 == 0);
     cg::thread_block block = cg::this_thread_block();
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
     // micro-optimization: we iterate backwards so that
@@ -257,37 +286,42 @@ __global__ void softmax_forward_kernel5(float* out, float inv_temperature, const
     // matmul operation that immediately follows.
     // int idx = blockIdx.x * warp.meta_group_size() + warp.meta_group_rank(); // forward order
     int idx = (gridDim.x - blockIdx.x - 1) * warp.meta_group_size() + warp.meta_group_rank(); // backward order
-    if(idx >= N * T) {
+    if (idx >= N * T)
+    {
         return;
     }
     int own_pos = idx % T;
     int pos_by_4 = own_pos / 4;
 
     // one row of inp, i.e. inp[idx, :] of shape (T,)
-    const float* x = inp + idx * T;
+    const float *x = inp + idx * T;
 
     // not INF, so we don't get NaNs accidentally when subtracting two values.
     float maxval = -FLT_MAX;
     float sumval = 0.0f;
 
-    const float4* x_vec = reinterpret_cast<const float4*>(x);
-    for (int i = warp.thread_rank(); i < pos_by_4; i += warp.size()) {
+    const float4 *x_vec = reinterpret_cast<const float4 *>(x);
+    for (int i = warp.thread_rank(); i < pos_by_4; i += warp.size())
+    {
         float4 v = x_vec[i];
         float old_maxval = maxval;
-        for(int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 4; ++k)
+        {
             maxval = fmaxf(maxval, vec_at(v, k));
         }
         sumval *= expf(inv_temperature * (old_maxval - maxval));
-        for(int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 4; ++k)
+        {
             sumval += expf(inv_temperature * (vec_at(v, k) - maxval));
         }
     }
 
-    if(4*pos_by_4 + warp.thread_rank() <= own_pos) {
+    if (4 * pos_by_4 + warp.thread_rank() <= own_pos)
+    {
         float old_maxval = maxval;
-        maxval = fmaxf(maxval, x[4*pos_by_4 + warp.thread_rank()]);
+        maxval = fmaxf(maxval, x[4 * pos_by_4 + warp.thread_rank()]);
         sumval *= expf(inv_temperature * (old_maxval - maxval));
-        sumval += expf(inv_temperature * (x[4*pos_by_4 + warp.thread_rank()] - maxval));
+        sumval += expf(inv_temperature * (x[4 * pos_by_4 + warp.thread_rank()] - maxval));
     }
 
     float global_maxval = cg::reduce(warp, maxval, cg::greater<float>{});
@@ -297,33 +331,40 @@ __global__ void softmax_forward_kernel5(float* out, float inv_temperature, const
     float norm = 1.f / sum;
 
     // divide the whole row by the sum
-    for (int i = warp.thread_rank(); i <= own_pos; i += warp.size()) {
+    for (int i = warp.thread_rank(); i <= own_pos; i += warp.size())
+    {
         // recalculation is faster than doing the round-trip through memory.
         float ev = expf(inv_temperature * (__ldcs(x + i) - global_maxval));
         __stcs(out + idx * T + i, ev * norm);
     }
 }
 
-__global__ void residual_forward_kernel(float* out, float* inp1, float* inp2, int N) {
+__global__ void residual_forward_kernel(float *out, float *inp1, float *inp2, int N)
+{
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < N) {
+    if (idx < N)
+    {
         out[idx] = __ldcs(&inp1[idx]) + __ldcs(&inp2[idx]);
     }
 }
 
 #define GELU_SCALING_FACTOR sqrtf(2.0f / M_PI)
-__global__ void gelu_forward_kernel(float* out, const float* inp, int N) {
+__global__ void gelu_forward_kernel(float *out, const float *inp, int N)
+{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) {
+    if (i < N)
+    {
         float xi = inp[i];
         float cube = 0.044715f * xi * xi * xi;
         out[i] = 0.5f * xi * (1.0f + tanhf(GELU_SCALING_FACTOR * (xi + cube)));
     }
 }
 
-__global__ void gelu_backward_kernel(float* dinp, const float* inp, const float* dout, const int N) {
+__global__ void gelu_backward_kernel(float *dinp, const float *inp, const float *dout, const int N)
+{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) {
+    if (i < N)
+    {
         float x = inp[i];
         float cube = 0.044715f * x * x * x;
         float tanh_arg = GELU_SCALING_FACTOR * (x + cube);
@@ -340,18 +381,19 @@ __global__ void gelu_backward_kernel(float* dinp, const float* inp, const float*
 // the idea is to employ one block to reduce along several columns,
 // where each block has a width of 32 columns to ensure coalesced access.
 // at the end we accumulate the reductions performed by the warps in each block via shared memory
-__global__ void matmul_backward_bias_kernel4(float* dbias, const float* dout, int B, int T, int OC) {
+__global__ void matmul_backward_bias_kernel4(float *dbias, const float *dout, int B, int T, int OC)
+{
     // this kernel is launched with 1D grid_dim of OC/32
     // for example let's say block_size is 128
-    extern __shared__ float smem[]; // of size block_size (128)
+    extern __shared__ float smem[];             // of size block_size (128)
     const int warp_id = threadIdx.x / warpSize; // warp index in the block, 0,1,2,3
     const int lane_id = threadIdx.x % warpSize; // thread index in the warp, 0,1,2,...,31
-    const int tl = blockIdx.x * warpSize; // pointer to the start column for this block
-    const int vstep = blockDim.x / warpSize; // number of warps in a block, e.g. 4
+    const int tl = blockIdx.x * warpSize;       // pointer to the start column for this block
+    const int vstep = blockDim.x / warpSize;    // number of warps in a block, e.g. 4
 
     // pointer to the start of the column for one lane of threads
     // so e.g. 4 threads (of the same lane_id) will reduce this one column
-    const float* dout_col = dout + tl + lane_id;
+    const float *dout_col = dout + tl + lane_id;
 
     // column reductions by looping through the rows
     // each of the 4 threads offsets by its warp_id and then skips by vstep
@@ -359,7 +401,8 @@ __global__ void matmul_backward_bias_kernel4(float* dbias, const float* dout, in
     // importantly, consecutive threads (in threadId) are processing adjacent columns,
     // leading to a coalesced memory access pattern
     float dout_sum = 0.0f;
-    for (int row = warp_id; row < B * T; row += vstep) {
+    for (int row = warp_id; row < B * T; row += vstep)
+    {
         dout_sum += dout_col[row * OC];
     }
     smem[lane_id + warp_id * warpSize] = dout_sum;
@@ -367,8 +410,10 @@ __global__ void matmul_backward_bias_kernel4(float* dbias, const float* dout, in
 
     // warp_id 0 reduces the shared memory column-wise, linearly
     dout_sum = 0.0f;
-    if (warp_id == 0) {
-        for (int j = 0; j < vstep; j++) {
+    if (warp_id == 0)
+    {
+        for (int j = 0; j < vstep; j++)
+        {
             dout_sum += smem[lane_id + j * warpSize];
         }
         dbias[tl + lane_id] += dout_sum;
@@ -376,9 +421,10 @@ __global__ void matmul_backward_bias_kernel4(float* dbias, const float* dout, in
 }
 
 // uses shared memory instead for the reduces
-__global__ void layernorm_backward_kernel2(float* dinp, float* dweight, float* dbias,
-                                           const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
-                                           int B, int T, int C) {
+__global__ void layernorm_backward_kernel2(float *dinp, float *dweight, float *dbias,
+                                           const float *dout, const float *inp, const float *weight, const float *mean, const float *rstd,
+                                           int B, int T, int C)
+{
     extern __shared__ float shared[]; // size = 2 * C
 
     namespace cg = cooperative_groups;
@@ -386,33 +432,38 @@ __global__ void layernorm_backward_kernel2(float* dinp, float* dweight, float* d
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
     int idx = blockIdx.x * warp.meta_group_size() + warp.meta_group_rank();
     int N = B * T;
-    if(idx >= N) { return; } // thread guards
+    if (idx >= N)
+    {
+        return;
+    } // thread guards
 
     int b = idx / T;
     int t = idx % T;
 
-    const float* dout_bt = dout + b * T * C + t * C;
-    const float* inp_bt = inp + b * T * C + t * C;
-    float* dinp_bt = dinp + b * T * C + t * C;
+    const float *dout_bt = dout + b * T * C + t * C;
+    const float *inp_bt = inp + b * T * C + t * C;
+    float *dinp_bt = dinp + b * T * C + t * C;
     const float mean_bt = mean[b * T + t];
     const float rstd_bt = rstd[b * T + t];
 
     // the first half of shared memory is bias, second is weight
-    float* dbias_shared = shared;
-    float* dweight_shared = shared + C;
+    float *dbias_shared = shared;
+    float *dweight_shared = shared + C;
 
-    // init shared memory to zero
-    #pragma unroll
-	for(int i = threadIdx.x; i < C; i+= blockDim.x){
-       dbias_shared[i] = 0.0f;
-       dweight_shared[i] = 0.0f;
+// init shared memory to zero
+#pragma unroll
+    for (int i = threadIdx.x; i < C; i += blockDim.x)
+    {
+        dbias_shared[i] = 0.0f;
+        dweight_shared[i] = 0.0f;
     }
     __syncthreads();
 
     // first: two reduce operations
     float dnorm_mean = 0.0f;
     float dnorm_norm_mean = 0.0f;
-    for (int i = warp.thread_rank(); i < C; i  += warp.size()) {
+    for (int i = warp.thread_rank(); i < C; i += warp.size())
+    {
         float norm_bti = (inp_bt[i] - mean_bt) * rstd_bt;
         float dnorm_i = weight[i] * dout_bt[i];
         dnorm_mean += dnorm_i;
@@ -424,7 +475,8 @@ __global__ void layernorm_backward_kernel2(float* dinp, float* dweight, float* d
     dnorm_norm_mean = dnorm_norm_mean / C;
 
     // now iterate again and accumulate all the gradients
-    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+    for (int i = warp.thread_rank(); i < C; i += warp.size())
+    {
         float norm_bti = (inp_bt[i] - mean_bt) * rstd_bt;
         float dnorm_i = weight[i] * dout_bt[i];
         // gradient contribution to bias
@@ -433,23 +485,25 @@ __global__ void layernorm_backward_kernel2(float* dinp, float* dweight, float* d
         atomicAdd(&dweight_shared[i], norm_bti * dout_bt[i]);
         // gradient contribution to input
         float dval = 0.0f;
-        dval += dnorm_i; // term 1
-        dval -= dnorm_mean; // term 2
+        dval += dnorm_i;                    // term 1
+        dval -= dnorm_mean;                 // term 2
         dval -= norm_bti * dnorm_norm_mean; // term 3
-        dval *= rstd_bt; // final scale
+        dval *= rstd_bt;                    // final scale
         dinp_bt[i] += dval;
     }
     __syncthreads();
 
     // write to global memory
-	for(int i = threadIdx.x; i < C; i+= blockDim.x){
+    for (int i = threadIdx.x; i < C; i += blockDim.x)
+    {
         atomicAdd(&dbias[i], dbias_shared[i]);
         atomicAdd(&dweight[i], dweight_shared[i]);
-	}
+    }
 }
 
-__global__ void softmax_autoregressive_backward_kernel(float* dpreatt, const float* datt, const float* att,
-                                                       int B, int T, int C, float scale) {
+__global__ void softmax_autoregressive_backward_kernel(float *dpreatt, const float *datt, const float *att,
+                                                       int B, int T, int C, float scale)
+{
     constexpr const int BlockSize = 256;
     constexpr int T_per_block = 4;
     cg::thread_block block = cg::this_thread_block();
@@ -458,25 +512,29 @@ __global__ void softmax_autoregressive_backward_kernel(float* dpreatt, const flo
 
     int idx = blockIdx.y;
     // go through blocks in reverse order, so the slowest block starts first
-    int t0 = T - 1 - T_per_block*blockIdx.x;
+    int t0 = T - 1 - T_per_block * blockIdx.x;
 
     att += idx * T * T;
     datt += idx * T * T;
     dpreatt += idx * T * T;
 
-    if (warp.meta_group_rank() == 0) {
+    if (warp.meta_group_rank() == 0)
+    {
         block_acc[warp.thread_rank()] = 0;
     }
 
-    for(int to = 0; to < T_per_block; ++to) {
+    for (int to = 0; to < T_per_block; ++to)
+    {
         int t = t0 - to;
-        if(t < 0) return;
-        const float* att_bth = att + t * T;
-        const float* datt_bth = datt + t * T;
-        float* dpreatt_bth = dpreatt + t * T;
+        if (t < 0)
+            return;
+        const float *att_bth = att + t * T;
+        const float *datt_bth = datt + t * T;
+        float *dpreatt_bth = dpreatt + t * T;
 
         float local_sum = 0;
-        for (int t2 = block.thread_rank(); t2 <= t; t2 += BlockSize) {
+        for (int t2 = block.thread_rank(); t2 <= t; t2 += BlockSize)
+        {
             local_sum += att_bth[t2] * datt_bth[t2];
         }
 
@@ -484,7 +542,8 @@ __global__ void softmax_autoregressive_backward_kernel(float* dpreatt, const flo
         block.sync();
         local_sum = cg::reduce(warp, block_acc[warp.thread_rank()], cg::plus<float>{});
 
-        for (int t3 = block.thread_rank(); t3 <= t; t3 += BlockSize) {
+        for (int t3 = block.thread_rank(); t3 <= t; t3 += BlockSize)
+        {
             // don't touch the cache. Some parts will still be here from the previous loop, and
             // we want to exploit those.
             float acc = __ldcs(att_bth + t3) * (__ldcs(datt_bth + t3) - local_sum);
@@ -495,45 +554,50 @@ __global__ void softmax_autoregressive_backward_kernel(float* dpreatt, const flo
 
 // Implements linear interpolation using only two floating-point operations (as opposed to three in a naive implementation).
 // Reference: https://developer.nvidia.com/blog/lerp-faster-cuda
-__device__ inline float lerp(float start, float end, float weight) {
+__device__ inline float lerp(float start, float end, float weight)
+{
     return fma(weight, end, fma(-weight, start, start));
 }
 
-__global__ void adamw_kernel2(float* params_memory, float* grads_memory, float* m_memory, float* v_memory, long num_parameters,
-                              float learning_rate, float beta1, float beta2, float beta1_correction, float beta2_correction, float eps, float weight_decay) {
-   int i = blockIdx.x * blockDim.x + threadIdx.x;
-   if (i >= num_parameters) return;  // guard
-   float grad = grads_memory[i];
-   float m = m_memory[i];
-   float v = v_memory[i];
-   // update the first moment (momentum)
-   m = lerp(grad, m, beta1);
-   m_memory[i] = m;
-   // update the second moment (RMSprop)
-   v = lerp(grad * grad, v, beta2);
-   v_memory[i] = v;
-   m /= beta1_correction;  // m_hat
-   v /= beta2_correction;  // v_hat
-   params_memory[i] -= learning_rate * (m / (sqrtf(v) + eps) + weight_decay * params_memory[i]);
+__global__ void adamw_kernel2(float *params_memory, float *grads_memory, float *m_memory, float *v_memory, long num_parameters,
+                              float learning_rate, float beta1, float beta2, float beta1_correction, float beta2_correction, float eps, float weight_decay)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_parameters)
+        return; // guard
+    float grad = grads_memory[i];
+    float m = m_memory[i];
+    float v = v_memory[i];
+    // update the first moment (momentum)
+    m = lerp(grad, m, beta1);
+    m_memory[i] = m;
+    // update the second moment (RMSprop)
+    v = lerp(grad * grad, v, beta2);
+    v_memory[i] = v;
+    m /= beta1_correction; // m_hat
+    v /= beta2_correction; // v_hat
+    params_memory[i] -= learning_rate * (m / (sqrtf(v) + eps) + weight_decay * params_memory[i]);
 }
 
-struct SoftmaxParams {
+struct SoftmaxParams
+{
     float Scale;
     float Offset;
 };
 
-
-__device__ SoftmaxParams prepare_softmax_blockwide_nofloat4(cg::thread_block_tile<32>& warp,
-                                                   int idx, const float* inp, int V, int P) {
+__device__ SoftmaxParams prepare_softmax_blockwide_nofloat4(cg::thread_block_tile<32> &warp,
+                                                            int idx, const float *inp, int V, int P)
+{
     // same but not float4
     // one row of inp, i.e. inp[idx, :] of shape (V,)
 
-    const float* x = inp + idx * P;
+    const float *x = inp + idx * P;
     float thread_maxval = -INFINITY;
     float thread_sumval = 0.0f;
     // do the loop in reverse to maximise probability of L2 cache hits
     // so even small L2s get some hits on the 2nd read of the same thread
-    for (int i = V + threadIdx.x - blockDim.x; i >= 0; i -= blockDim.x) {
+    for (int i = V + threadIdx.x - blockDim.x; i >= 0; i -= blockDim.x)
+    {
         float v = x[i];
         float old_maxval = thread_maxval;
         thread_maxval = fmaxf(thread_maxval, v);
@@ -553,7 +617,10 @@ __device__ SoftmaxParams prepare_softmax_blockwide_nofloat4(cg::thread_block_til
     // reduce maxval within each warp
     float warp_maxval = cg::reduce(warp, thread_maxval, cg::greater<float>{});
     // thread 0 in each warp writes to shared memory
-    if (lane_id == 0) { shared_maxval[warp_id] = warp_maxval; }
+    if (lane_id == 0)
+    {
+        shared_maxval[warp_id] = warp_maxval;
+    }
     __syncthreads();
     // each thread now loads the maxval across previous warps
     // if the thread is "out of range" of data, use -FLT_MAX as the maxval
@@ -564,7 +631,10 @@ __device__ SoftmaxParams prepare_softmax_blockwide_nofloat4(cg::thread_block_til
     thread_sumval *= expf(thread_maxval - block_maxval);
     // (warp-level) reduce sumval, thread 0 in each warp saves result in shared memory
     float warp_sumval = cg::reduce(warp, thread_sumval, cg::plus<float>{});
-    if (lane_id == 0) { shared_sumval[warp_id] = warp_sumval; }
+    if (lane_id == 0)
+    {
+        shared_sumval[warp_id] = warp_sumval;
+    }
     __syncthreads();
     // same strategy, now reduce sumval across warps
     warp_sumval = (lane_id < num_warps) ? shared_sumval[lane_id] : 0.0f;
@@ -575,9 +645,10 @@ __device__ SoftmaxParams prepare_softmax_blockwide_nofloat4(cg::thread_block_til
 
 // same as 2 but not using float4 (see dev/cuda/classifier_fused.cu)
 // will _update_ logits to logit gradients
-__global__ void fused_classifier_kernel3(float* logits, float* losses, float* probs,
-                                         const float* dlosses, const int* targets,
-                                         int B, int T, int V, int P) {
+__global__ void fused_classifier_kernel3(float *logits, float *losses, float *probs,
+                                         const float *dlosses, const int *targets,
+                                         int B, int T, int V, int P)
+{
     namespace cg = cooperative_groups;
     cg::thread_block block = cg::this_thread_block();
     cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
@@ -588,22 +659,25 @@ __global__ void fused_classifier_kernel3(float* logits, float* losses, float* pr
     SoftmaxParams sp = prepare_softmax_blockwide_nofloat4(warp, idx, logits, V, P);
 
     // calculate the probability needed for the loss and update (single-threaded)
-    if(threadIdx.x == 0) {
+    if (threadIdx.x == 0)
+    {
         float prob = expf(logits[idx * P + ix] - sp.Offset) * sp.Scale;
         losses[idx] = -logf(prob);
     }
 
     // very sensible default for dlosses is 1/(B*T), which is the uniform loss
-    float dloss = dlosses != NULL ? dlosses[idx] : 1.0f / (B*T);
+    float dloss = dlosses != NULL ? dlosses[idx] : 1.0f / (B * T);
     // calculate the gradients directly, saves bandwidth from probs during training
     // but also supports writing probs for inference-only and debugging
-    const float* logits_vec = logits + idx * P;
-    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    const float *logits_vec = logits + idx * P;
+    for (int i = threadIdx.x; i < V; i += blockDim.x)
+    {
         // this is the 2nd read of logits after the one in prepare_softmax2
         // this data will never be needed again, so we reduce cache persistence
         float v = __ldcs(&logits_vec[i]);
         float prob = expf(v - sp.Offset) * sp.Scale;
-        if (probs != NULL) {
+        if (probs != NULL)
+        {
             probs[idx * P + i] = prob;
         }
         float indicator = (i == ix) ? 1.0f : 0.0f;
@@ -611,47 +685,52 @@ __global__ void fused_classifier_kernel3(float* logits, float* losses, float* pr
     }
 }
 
-__device__ float4 ld_vec(const float* address) {
-    return *reinterpret_cast<const float4*>(address);
+__device__ float4 ld_vec(const float *address)
+{
+    return *reinterpret_cast<const float4 *>(address);
 }
 
-__device__ void st_vec(float* address, float4 val) {
-    *reinterpret_cast<float4*>(address) = val;
+__device__ void st_vec(float *address, float4 val)
+{
+    *reinterpret_cast<float4 *>(address) = val;
 }
 
-//convert to half precision
-__global__ void convert_to_FP16(half* out, const float* in, int n){
+// convert to half precision
+__global__ void convert_to_FP16(half *out, const float *in, int n)
+{
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) {
+    if (i >= n)
+    {
         return;
     }
 
     out[i] = __float2half(in[i]);
 }
 
-__global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved(float* out,
-                                                                const half* inp, const half* weight, const float* bias,
-                                                                int C, int OC) {
-    
-    //we need the position of the warp in the 2D output matrix
-    // and the index of the thread in the 1D block
-    int warpPosX   = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
-    int warpPosY   = blockIdx.y * 2 + (threadIdx.x / 64);
+__global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved(float *out,
+                                                                                     const half *inp, const half *weight, const float *bias,
+                                                                                     int C, int OC)
+{
+
+    // we need the position of the warp in the 2D output matrix
+    //  and the index of the thread in the 1D block
+    int warpPosX = blockIdx.x * 2 + (threadIdx.x / 32) % 2;
+    int warpPosY = blockIdx.y * 2 + (threadIdx.x / 64);
 
     int warpPosInBlockX = warpPosX % 2;
     int warpPosInBlockY = warpPosY % 2;
 
-    int laneIndex   = threadIdx.x % 32;
+    int laneIndex = threadIdx.x % 32;
 
     __shared__ __align__(32) half shared_inp[32][72];
     __shared__ __align__(32) half shared_weights[32][72];
 
-    //Each warp works on one 16 by 16 tile of the output matrix
+    // Each warp works on one 16 by 16 tile of the output matrix
 
-    //defines what ROW of inp we care about
+    // defines what ROW of inp we care about
     int warpFirstDataRow = warpPosX * 16;
 
-    //defines what COLUMN of W^T we care about
+    // defines what COLUMN of W^T we care about
     int warpFirstDataColumn = warpPosY * 16;
 
     int blockFirstDataRow = blockIdx.x * 32;
@@ -666,30 +745,33 @@ __global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory_impr
 
     nvcuda::wmma::fill_fragment(acc, 0.0f);
 
-    for(int i = 0; i < C / 64; i++){
-        //shared value loading loop
-        // we pretend our half values are much larger int4 values (each has 16 bytes i.e. 8 half values)
-        // for copying
-        for(int k = 0; k < 2; k++){
+    for (int i = 0; i < C / 64; i++)
+    {
+        // shared value loading loop
+        //  we pretend our half values are much larger int4 values (each has 16 bytes i.e. 8 half values)
+        //  for copying
+        for (int k = 0; k < 2; k++)
+        {
             int slotToLoadIndex = threadIdx.x + k * 128;
-            *(( int4*) &shared_inp[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
-                *(( const int4* ) (inp + blockFirstDataRow * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
+            *((int4 *)&shared_inp[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) =
+                *((const int4 *)(inp + blockFirstDataRow * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
 
-            *(( int4*) &shared_weights[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) = 
-                *(( const int4* )(weight + blockFirstDataColumn * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
+            *((int4 *)&shared_weights[slotToLoadIndex / 8][(slotToLoadIndex % 8) * 8]) =
+                *((const int4 *)(weight + blockFirstDataColumn * C + i * 64 + (slotToLoadIndex / 8) * C + (slotToLoadIndex % 8) * 8));
         }
 
         __syncthreads();
 
-        for(int k = 0; k < 4; k++){
-            //Our position in inp
-            half* inpDataPos = &shared_inp[warpPosInBlockX * 16][k*16];
+        for (int k = 0; k < 4; k++)
+        {
+            // Our position in inp
+            half *inpDataPos = &shared_inp[warpPosInBlockX * 16][k * 16];
 
             nvcuda::wmma::load_matrix_sync(inpFrag, inpDataPos, 72);
 
-            //Our position in weight. The values we add are structured the same because
-            // we are computing W^T, but what we have stored in memory is just W
-            const half* wDataPos = &shared_weights[warpPosInBlockY * 16][k*16];
+            // Our position in weight. The values we add are structured the same because
+            //  we are computing W^T, but what we have stored in memory is just W
+            const half *wDataPos = &shared_weights[warpPosInBlockY * 16][k * 16];
 
             nvcuda::wmma::load_matrix_sync(wFrag, wDataPos, 72);
 
@@ -699,40 +781,43 @@ __global__ void matmul_forward_kernel4_mixed_precision_tensor_shared_memory_impr
         __syncthreads();
     }
 
-    float* outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
+    float *outDataPos = out + warpFirstDataRow * OC + warpFirstDataColumn;
 
     nvcuda::wmma::store_matrix_sync(outDataPos, acc, OC, nvcuda::wmma::mem_row_major);
 
     __syncwarp();
 
-    if(bias != NULL){
-        float* laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
-        const float* biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
-        
-        for(int i = 0; i < 8; i++){
+    if (bias != NULL)
+    {
+        float *laneStart = outDataPos + (laneIndex / 2) * OC + (laneIndex % 2) * 8;
+        const float *biasStart = bias + warpFirstDataColumn + (laneIndex % 2) * 8;
+
+        for (int i = 0; i < 8; i++)
+        {
             *(laneStart + i) += *(biasStart + i);
         }
     }
 }
 
-
 // ----------------------------------------------------------------------------
 // kernel launchers
 
-void encoder_forward(float* out,
-                     const int* inp, const float* wte, const float* wpe,
-                     int B, int T, int C) {
+void encoder_forward(float *out,
+                     const int *inp, const float *wte, const float *wpe,
+                     int B, int T, int C)
+{
     assert(C % 4 == 0);
     const int block_size = 512;
     const int N = B * T * C;
     const int grid_size = CEIL_DIV(N / 4, block_size);
-    encoder_forward_kernel3<<<grid_size, block_size>>>((float4*) out, inp, (float4*) wte, (float4*) wpe, B, T, C);
+    encoder_forward_kernel3<<<grid_size, block_size>>>((float4 *)out, inp, (float4 *)wte, (float4 *)wpe, B, T, C);
     cudaCheck(cudaGetLastError());
 }
 
-void encoder_backward(float* dwte, float* dwpe,
-                    const float* dout, const int* inp,
-                    int B, int T, int C) {
+void encoder_backward(float *dwte, float *dwpe,
+                      const float *dout, const int *inp,
+                      int B, int T, int C)
+{
     const int N = B * T * C;
     const int block_size = 256;
     const int grid_size = CEIL_DIV(N, block_size);
@@ -740,9 +825,10 @@ void encoder_backward(float* dwte, float* dwpe,
     cudaCheck(cudaGetLastError());
 }
 
-void layernorm_forward(float* out, float* mean, float* rstd,
-                       float* inp, float* weight, float* bias,
-                       int B, int T, int C) {
+void layernorm_forward(float *out, float *mean, float *rstd,
+                       float *inp, float *weight, float *bias,
+                       int B, int T, int C)
+{
     const int block_size = 512;
     const int N = B * T;
     const int grid_size = CEIL_DIV(N * 32, block_size);
@@ -750,10 +836,11 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
-void matmul_forward_precision_optimization(float* out,
-                    const float* inp, const float* weight, const float* bias,
-                    int B, int T, int C, int OC){
-    
+void matmul_forward_precision_optimization(float *out,
+                                           const float *inp, const float *weight, const float *bias,
+                                           int B, int T, int C, int OC)
+{
+
     int convert_block_size = 256;
     dim3 blockDimConvert(convert_block_size);
 
@@ -762,30 +849,31 @@ void matmul_forward_precision_optimization(float* out,
 
     dim3 gridDimWeightConvert(CEIL_DIV(OC * C, convert_block_size));
     convert_to_FP16<<<gridDimWeightConvert, blockDimConvert>>>(weights_to_FP16_buffer, weight, OC * C);
-    
+
     cudaCheck(cudaGetLastError());
 
-    //the kernel arranges the output matrix as blocks with 4 warps in each, where each warp has dimensions
-    // 16 x 16 and 32 lanes (these numbers are given by the specification of the WMMA functions)
+    // the kernel arranges the output matrix as blocks with 4 warps in each, where each warp has dimensions
+    //  16 x 16 and 32 lanes (these numbers are given by the specification of the WMMA functions)
 
     dim3 gridDimCalculate(CEIL_DIV(B * T, 32), CEIL_DIV(OC, 32));
     dim3 blockDimCalculate(128);
 
-    matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved<<<gridDimCalculate, blockDimCalculate>>>
-            (out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
+    matmul_forward_kernel4_mixed_precision_tensor_shared_memory_improved<<<gridDimCalculate, blockDimCalculate>>>(out, activation_to_FP16_buffer, weights_to_FP16_buffer, bias, C, OC);
     cudaCheck(cudaGetLastError());
 }
 
 // kernel 1 is the most naive matmul kernel
-void matmul_forward(float* out,
-                    const float* inp, const float* weight, const float* bias,
-                    int B, int T, int C, int OC) {
+void matmul_forward(float *out,
+                    const float *inp, const float *weight, const float *bias,
+                    int B, int T, int C, int OC)
+{
     matmul_forward_precision_optimization(out, inp, weight, bias, B, T, C, OC);
 }
 
-void attention_forward(float* out, float* qkvr, float* att,
-                       float* inp,
-                       int B, int T, int C, int NH) {
+void attention_forward(float *out, float *qkvr, float *att,
+                       float *inp,
+                       int B, int T, int C, int NH)
+{
     // Note: `inp` is not needed for backward pass, so we re-use it as a scratch buffer.
     // Its contents will be overwritten by this function.
     const int block_size = 256;
@@ -809,7 +897,7 @@ void attention_forward(float* out, float* qkvr, float* att,
     // batched matrix multiply with cuBLAS
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    float* preatt = inp;
+    float *preatt = inp;
     cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &alpha, k, HS, T * HS, q, HS, T * HS, &beta, preatt, T, T * T, B * NH));
 
     // multiply all elements of preatt elementwise by scale
@@ -819,7 +907,7 @@ void attention_forward(float* out, float* qkvr, float* att,
     cudaCheck(cudaGetLastError());
 
     // new approach: first cuBLAS another batched matmul
-    float* vaccum = inp;
+    float *vaccum = inp;
     // y = att @ v # (B, nh, T, T) @ (B, nh, T, hs) -> (B, nh, T, hs)
     cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &alpha, v, HS, T * HS, att, T, T * T, &beta, vaccum, HS, T * HS, B * NH));
 
@@ -830,38 +918,43 @@ void attention_forward(float* out, float* qkvr, float* att,
     cudaCheck(cudaGetLastError());
 }
 
-void residual_forward(float* out, float* inp1, float* inp2, int N) {
+void residual_forward(float *out, float *inp1, float *inp2, int N)
+{
     const int block_size = 256;
     const int grid_size = CEIL_DIV(N, block_size);
     residual_forward_kernel<<<grid_size, block_size>>>(out, inp1, inp2, N);
     cudaCheck(cudaGetLastError());
 }
 
-void gelu_forward(float* out, const float* inp, int N) {
+void gelu_forward(float *out, const float *inp, int N)
+{
     const int block_size = 128;
     const int grid_size = CEIL_DIV(N, block_size);
     gelu_forward_kernel<<<grid_size, block_size>>>(out, inp, N);
     cudaCheck(cudaGetLastError());
 }
 
-void gelu_backward(float* dinp, const float* inp, const float* dout, const int N) {
+void gelu_backward(float *dinp, const float *inp, const float *dout, const int N)
+{
     const int block_size = 128;
     const int grid_size = CEIL_DIV(N, block_size);
     gelu_backward_kernel<<<grid_size, block_size>>>(dinp, inp, dout, N);
     cudaCheck(cudaGetLastError());
 }
 
-void matmul_backward(float* dinp, float* dweight, float* dbias,
-                     float* dout, float* inp, float* weight,
-                     int B, int T, int C, int OC) {
+void matmul_backward(float *dinp, float *dweight, float *dbias,
+                     float *dout, float *inp, float *weight,
+                     int B, int T, int C, int OC)
+{
     float one = 1.0f;
     float zero = 0.0f;
     // backward to input, uses = in the backward pass (set the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B * T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
     // backward to weight, uses += in the backward pass (accumulate the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
+    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B * T, &one, inp, C, dout, OC, &one, dweight, C));
     // backward to bias, if given, does a +=
-    if (dbias != NULL) {
+    if (dbias != NULL)
+    {
         const int block_size = 1024;
         const int grid_size = OC / 32; // for now, OC must be divisible by 32 for this kernel to work
         matmul_backward_bias_kernel4<<<grid_size, block_size, block_size * sizeof(float)>>>(dbias, dout, B, T, OC);
@@ -869,12 +962,13 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
     }
 }
 
-void layernorm_backward(float* dinp, float* dweight, float* dbias,
-                        const float* dout, const float* inp, const  float* weight, const float* mean, const float* rstd,
-                        int B, int T, int C) {
+void layernorm_backward(float *dinp, float *dweight, float *dbias,
+                        const float *dout, const float *inp, const float *weight, const float *mean, const float *rstd,
+                        int B, int T, int C)
+{
     const int block_size = 512;
     const int N = B * T;
-    const int grid_size = CEIL_DIV(32*N, block_size);
+    const int grid_size = CEIL_DIV(32 * N, block_size);
     size_t shared_mem_size = 2 * C * sizeof(float);
     layernorm_backward_kernel2<<<grid_size, block_size, shared_mem_size>>>(dinp, dweight, dbias, dout, inp, weight, mean, rstd, B, T, C);
     cudaCheck(cudaGetLastError());
@@ -882,10 +976,11 @@ void layernorm_backward(float* dinp, float* dweight, float* dbias,
 
 // the sequence of transformations in this compound op is:
 // inp (B,T,3C) -> qkvr (B,T,3C) -> preatt (B,NH,T,T) -> att (B,NH,T,T) -> vaccum (B,T,C) -> out (B,T,C)
-void attention_backward(float* dinp, float* dqkvr, float* dpreatt, float* datt, float* scratch,
-                        const float* dout,
-                        const float* qkvr, const float* att,
-                        int B, int T, int C, int NH) {
+void attention_backward(float *dinp, float *dqkvr, float *dpreatt, float *datt, float *scratch,
+                        const float *dout,
+                        const float *qkvr, const float *att,
+                        int B, int T, int C, int NH)
+{
     const int block_size = 256;
     int HS = C / NH; // head size
     const float one = 1.0f;
@@ -923,9 +1018,10 @@ void attention_backward(float* dinp, float* dqkvr, float* dpreatt, float* datt, 
 }
 
 // replaces logits with logit gradients
-void fused_classifier3(float* logits, float* losses,
-                      const float* dlosses, const int* targets,
-                      int B, int T, int V, int P) {
+void fused_classifier3(float *logits, float *losses,
+                       const float *dlosses, const int *targets,
+                       int B, int T, int V, int P)
+{
     const int block_size = 1024;
     const int N = B * T;
     const int grid_size = N;
@@ -936,82 +1032,90 @@ void fused_classifier3(float* logits, float* losses,
 // ----------------------------------------------------------------------------
 // GPT-2 model definition
 
-typedef struct {
-    int max_seq_len; // max sequence length, e.g. 1024
-    int vocab_size; // vocab size, e.g. 50257
+typedef struct
+{
+    int max_seq_len;       // max sequence length, e.g. 1024
+    int vocab_size;        // vocab size, e.g. 50257
     int padded_vocab_size; // padded to e.g. %128==0, 50304
-    int num_layers; // number of layers, e.g. 12
-    int num_heads; // number of heads in attention, e.g. 12
-    int channels; // number of channels, e.g. 768
+    int num_layers;        // number of layers, e.g. 12
+    int num_heads;         // number of heads in attention, e.g. 12
+    int channels;          // number of channels, e.g. 768
 } GPT2Config;
 
 // the parameters of the model
 #define NUM_PARAMETER_TENSORS 16
-typedef struct {
-    float* wte; // (V, C)
-    float* wpe; // (maxT, C)
-    float* ln1w; // (L, C)
-    float* ln1b; // (L, C)
-    float* qkvw; // (L, 3*C, C)
-    float* qkvb; // (L, 3*C)
-    float* attprojw; // (L, C, C)
-    float* attprojb; // (L, C)
-    float* ln2w; // (L, C)
-    float* ln2b; // (L, C)
-    float* fcw; // (L, 4*C, C)
-    float* fcb; // (L, 4*C)
-    float* fcprojw; // (L, C, 4*C)
-    float* fcprojb; // (L, C)
-    float* lnfw; // (C)
-    float* lnfb; // (C)
+typedef struct
+{
+    float *wte;      // (V, C)
+    float *wpe;      // (maxT, C)
+    float *ln1w;     // (L, C)
+    float *ln1b;     // (L, C)
+    float *qkvw;     // (L, 3*C, C)
+    float *qkvb;     // (L, 3*C)
+    float *attprojw; // (L, C, C)
+    float *attprojb; // (L, C)
+    float *ln2w;     // (L, C)
+    float *ln2b;     // (L, C)
+    float *fcw;      // (L, 4*C, C)
+    float *fcb;      // (L, 4*C)
+    float *fcprojw;  // (L, C, 4*C)
+    float *fcprojb;  // (L, C)
+    float *lnfw;     // (C)
+    float *lnfb;     // (C)
 } ParameterTensors;
 
-void fill_in_parameter_sizes(size_t* param_sizes, GPT2Config config) {
+void fill_in_parameter_sizes(size_t *param_sizes, GPT2Config config)
+{
     int Vp = config.padded_vocab_size;
     int C = config.channels;
     int maxT = config.max_seq_len;
     int L = config.num_layers;
-    param_sizes[0] = Vp * C; // wte
-    param_sizes[1] = maxT * C; // wpe
-    param_sizes[2] = L * C; // ln1w
-    param_sizes[3] = L * C; // ln1b
-    param_sizes[4] = L * (3 * C) * C; // qkvw
-    param_sizes[5] = L * (3 * C); // qkvb
-    param_sizes[6] = L * C * C; // attprojw
-    param_sizes[7] = L * C; // attprojb
-    param_sizes[8] = L * C; // ln2w
-    param_sizes[9] = L * C; // ln2b
+    param_sizes[0] = Vp * C;           // wte
+    param_sizes[1] = maxT * C;         // wpe
+    param_sizes[2] = L * C;            // ln1w
+    param_sizes[3] = L * C;            // ln1b
+    param_sizes[4] = L * (3 * C) * C;  // qkvw
+    param_sizes[5] = L * (3 * C);      // qkvb
+    param_sizes[6] = L * C * C;        // attprojw
+    param_sizes[7] = L * C;            // attprojb
+    param_sizes[8] = L * C;            // ln2w
+    param_sizes[9] = L * C;            // ln2b
     param_sizes[10] = L * (4 * C) * C; // fcw
-    param_sizes[11] = L * (4 * C); // fcb
+    param_sizes[11] = L * (4 * C);     // fcb
     param_sizes[12] = L * C * (4 * C); // fcprojw
-    param_sizes[13] = L * C; // fcprojb
-    param_sizes[14] = C; // lnfw
-    param_sizes[15] = C; // lnfb
+    param_sizes[13] = L * C;           // fcprojb
+    param_sizes[14] = C;               // lnfw
+    param_sizes[15] = C;               // lnfb
 }
 
 // allocate memory for the parameters and point the individual tensors to the right places
-float* malloc_and_point_parameters(ParameterTensors* params, size_t* param_sizes, int on_device) {
+float *malloc_and_point_parameters(ParameterTensors *params, size_t *param_sizes, int on_device)
+{
     // on_device: 0 = CPU, 1 = GPU
     // calculate the number of parameters
     size_t num_parameters = 0;
-    for (size_t i = 0; i < NUM_PARAMETER_TENSORS; i++) {
+    for (size_t i = 0; i < NUM_PARAMETER_TENSORS; i++)
+    {
         num_parameters += param_sizes[i];
     }
     // malloc all parameters all at once on the device
-    float* params_memory;
-    if (on_device) {
-        cudaCheck(cudaMalloc((void**)&params_memory, num_parameters * sizeof(float)));
-    } else {
-        params_memory = (float*)mallocCheck(num_parameters * sizeof(float));
+    float *params_memory;
+    if (on_device)
+    {
+        cudaCheck(cudaMalloc((void **)&params_memory, num_parameters * sizeof(float)));
+    }
+    else
+    {
+        params_memory = (float *)mallocCheck(num_parameters * sizeof(float));
     }
     // assign all the tensors their place in the array
-    float** ptrs[] = {
+    float **ptrs[] = {
         &params->wte, &params->wpe, &params->ln1w, &params->ln1b, &params->qkvw, &params->qkvb,
         &params->attprojw, &params->attprojb, &params->ln2w, &params->ln2b, &params->fcw, &params->fcb,
-        &params->fcprojw, &params->fcprojb, &params->lnfw, &params->lnfb
-    };
-    float* params_memory_iterator = params_memory;
-    for (size_t i = 0; i < NUM_PARAMETER_TENSORS; i++) {
+        &params->fcprojw, &params->fcprojb, &params->lnfw, &params->lnfb};
+    float *params_memory_iterator = params_memory;
+    for (size_t i = 0; i < NUM_PARAMETER_TENSORS; i++)
+    {
         *(ptrs[i]) = params_memory_iterator;
         params_memory_iterator += param_sizes[i];
     }
@@ -1019,156 +1123,168 @@ float* malloc_and_point_parameters(ParameterTensors* params, size_t* param_sizes
 }
 
 #define NUM_ACTIVATION_TENSORS 21
-typedef struct {
-    float* encoded; // (B, T, C)
-    float* ln1; // (L, B, T, C)
-    float* ln1_mean; // (L, B, T)
-    float* ln1_rstd; // (L, B, T)
-    float* atty; // (L, B, T, C)
-    float* att; // (L, B, NH, T, T)
-    float* attproj; // (L, B, T, C)
-    float* residual2; // (L, B, T, C)
-    float* ln2; // (L, B, T, C)
-    float* ln2_mean; // (L, B, T)
-    float* ln2_rstd; // (L, B, T)
-    float* fch; // (L, B, T, 4*C)
-    float* fch_gelu; // (L, B, T, 4*C)
-    float* fcproj; // (L, B, T, C)
-    float* residual3; // (L, B, T, C)
-    float* lnf; // (B, T, C)
-    float* lnf_mean; // (B, T)
-    float* lnf_rstd; // (B, T)
+typedef struct
+{
+    float *encoded;   // (B, T, C)
+    float *ln1;       // (L, B, T, C)
+    float *ln1_mean;  // (L, B, T)
+    float *ln1_rstd;  // (L, B, T)
+    float *atty;      // (L, B, T, C)
+    float *att;       // (L, B, NH, T, T)
+    float *attproj;   // (L, B, T, C)
+    float *residual2; // (L, B, T, C)
+    float *ln2;       // (L, B, T, C)
+    float *ln2_mean;  // (L, B, T)
+    float *ln2_rstd;  // (L, B, T)
+    float *fch;       // (L, B, T, 4*C)
+    float *fch_gelu;  // (L, B, T, 4*C)
+    float *fcproj;    // (L, B, T, C)
+    float *residual3; // (L, B, T, C)
+    float *lnf;       // (B, T, C)
+    float *lnf_mean;  // (B, T)
+    float *lnf_rstd;  // (B, T)
 
-    float* losses; // (B, T)
+    float *losses; // (B, T)
     // adding these two compared to the CPU .c code, needed for attention kernel as buffers
-    float* qkvr; // (L, B, T, 3*C)
+    float *qkvr; // (L, B, T, 3*C)
     // in inference mode, this buffer will store the logits
     // in training mode, this buffer will contain the *gradients* of the logits.
     // during the processing of transformer blocks, we will also use this as a
     // general scratchpad buffer. Allocation is made large enough to hold (B, T, 3C),
     // (B, NH, T, T), and (B, T, V) shaped tensors.
-    float* output;
+    float *output;
 } ActivationTensors;
 
-void fill_in_activation_sizes(size_t* act_sizes, int B, int T, GPT2Config config) {
+void fill_in_activation_sizes(size_t *act_sizes, int B, int T, GPT2Config config)
+{
     size_t Vp = config.padded_vocab_size;
     size_t L = config.num_layers;
     size_t NH = config.num_heads;
     size_t C = config.channels;
-    act_sizes[0] = B * T * C; // encoded
-    act_sizes[1] = L * B * T * C; // ln1
-    act_sizes[2] = L * B * T; // ln1_mean
-    act_sizes[3] = L * B * T; // ln1_rstd
-    act_sizes[4] = L * B * T * C; // atty
-    act_sizes[5] = L * B * NH * T * T; // att
-    act_sizes[6] = L * B * T * C; // attproj
-    act_sizes[7] = L * B * T * C; // residual2
-    act_sizes[8] = L * B * T * C; // ln2
-    act_sizes[9] = L * B * T; // ln2_mean
-    act_sizes[10] = L * B * T; // ln2_rstd
-    act_sizes[11] = L * B * T * 4*C; // fch
-    act_sizes[12] = L * B * T * 4*C; // fch_gelu
-    act_sizes[13] = L * B * T * C; // fcproj
-    act_sizes[14] = L * B * T * C; // residual3
-    act_sizes[15] = B * T * C; // lnf
-    act_sizes[16] = B * T; // lnf_mean
-    act_sizes[17] = B * T; // lnf_rstd
-    act_sizes[18] = B * T; // losses
-    act_sizes[19] = L * B * T * 3*C; // qkvr
-    act_sizes[20] = B * T * max(3*C, max(NH*T, Vp)); // output / scratch
+    act_sizes[0] = B * T * C;                            // encoded
+    act_sizes[1] = L * B * T * C;                        // ln1
+    act_sizes[2] = L * B * T;                            // ln1_mean
+    act_sizes[3] = L * B * T;                            // ln1_rstd
+    act_sizes[4] = L * B * T * C;                        // atty
+    act_sizes[5] = L * B * NH * T * T;                   // att
+    act_sizes[6] = L * B * T * C;                        // attproj
+    act_sizes[7] = L * B * T * C;                        // residual2
+    act_sizes[8] = L * B * T * C;                        // ln2
+    act_sizes[9] = L * B * T;                            // ln2_mean
+    act_sizes[10] = L * B * T;                           // ln2_rstd
+    act_sizes[11] = L * B * T * 4 * C;                   // fch
+    act_sizes[12] = L * B * T * 4 * C;                   // fch_gelu
+    act_sizes[13] = L * B * T * C;                       // fcproj
+    act_sizes[14] = L * B * T * C;                       // residual3
+    act_sizes[15] = B * T * C;                           // lnf
+    act_sizes[16] = B * T;                               // lnf_mean
+    act_sizes[17] = B * T;                               // lnf_rstd
+    act_sizes[18] = B * T;                               // losses
+    act_sizes[19] = L * B * T * 3 * C;                   // qkvr
+    act_sizes[20] = B * T * max(3 * C, max(NH * T, Vp)); // output / scratch
 }
 
 // Backward pass is conceptually quite different from forward, because we can discard
 // the activations of a layer as soon as we're done with it. This lets us aggressively
 // reuse memory, so that we need far fewer tensors for backward state.
 #define NUM_BACKWARD_TENSORS 3
-typedef struct {
-    float* bt4c; // (B, T, 4*C)
-    float* preatt; // (B, NH, T, T)
-    float* residual3; // (B, T, C)
+typedef struct
+{
+    float *bt4c;      // (B, T, 4*C)
+    float *preatt;    // (B, NH, T, T)
+    float *residual3; // (B, T, C)
 } GradActTensors;
 
-
-void fill_in_grad_act_sizes(size_t* act_sizes, int B, int T, GPT2Config config) {
+void fill_in_grad_act_sizes(size_t *act_sizes, int B, int T, GPT2Config config)
+{
     size_t NH = config.num_heads;
     size_t C = config.channels;
-    act_sizes[0] = B * T * 4 * C; // bt4c
+    act_sizes[0] = B * T * 4 * C;  // bt4c
     act_sizes[1] = B * NH * T * T; // preatt
-    act_sizes[2] = B * T * C; // residual3
+    act_sizes[2] = B * T * C;      // residual3
 }
 
-
-float* malloc_and_point(float** targets[], const size_t* act_sizes, int n) {
+float *malloc_and_point(float **targets[], const size_t *act_sizes, int n)
+{
     size_t num_activations = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++)
+    {
         num_activations += act_sizes[i];
     }
-    float* acts_memory;
-    cudaCheck(cudaMalloc((void**)&acts_memory, num_activations * sizeof(float)));
-    float* acts_memory_iterator = acts_memory;
-    for (size_t i = 0; i < n; i++) {
+    float *acts_memory;
+    cudaCheck(cudaMalloc((void **)&acts_memory, num_activations * sizeof(float)));
+    float *acts_memory_iterator = acts_memory;
+    for (size_t i = 0; i < n; i++)
+    {
         *(targets[i]) = acts_memory_iterator;
         acts_memory_iterator += act_sizes[i];
     }
     return acts_memory;
 }
 
-float* malloc_and_point_activations(ActivationTensors* acts, const size_t* act_sizes) {
-    float** ptrs[] = {
+float *malloc_and_point_activations(ActivationTensors *acts, const size_t *act_sizes)
+{
+    float **ptrs[] = {
         &acts->encoded, &acts->ln1, &acts->ln1_mean, &acts->ln1_rstd, &acts->atty,
         &acts->att, &acts->attproj, &acts->residual2, &acts->ln2, &acts->ln2_mean,
         &acts->ln2_rstd, &acts->fch, &acts->fch_gelu, &acts->fcproj, &acts->residual3, &acts->lnf,
-        &acts->lnf_mean, &acts->lnf_rstd, &acts->losses, &acts->qkvr, &acts->output
-    };
+        &acts->lnf_mean, &acts->lnf_rstd, &acts->losses, &acts->qkvr, &acts->output};
     return malloc_and_point(ptrs, act_sizes, NUM_ACTIVATION_TENSORS);
 }
 
-float* malloc_and_point_backward(GradActTensors* acts, const size_t* act_sizes) {
-    float** ptrs[] = {
-        &acts->bt4c, &acts->preatt, &acts->residual3
-    };
+float *malloc_and_point_backward(GradActTensors *acts, const size_t *act_sizes)
+{
+    float **ptrs[] = {
+        &acts->bt4c, &acts->preatt, &acts->residual3};
     return malloc_and_point(ptrs, act_sizes, NUM_BACKWARD_TENSORS);
 }
 
-typedef struct {
+typedef struct
+{
     GPT2Config config;
     // the weights of the model, and their sizes
     ParameterTensors params;
     size_t param_sizes[NUM_PARAMETER_TENSORS];
-    float* params_memory;
+    float *params_memory;
     size_t num_parameters;
     // gradients of the weights
     ParameterTensors grads;
-    float* grads_memory;
+    float *grads_memory;
     // buffers for the AdamW optimizer
-    float* m_memory;
-    float* v_memory;
+    float *m_memory;
+    float *v_memory;
     // the activations of the model, and their sizes
     ActivationTensors acts;
     size_t act_sizes[NUM_ACTIVATION_TENSORS];
-    float* acts_memory;
+    float *acts_memory;
     size_t num_activations;
     // gradients of the activations
     GradActTensors grads_acts;
     size_t num_grad_acts;
-    float* grads_acts_memory;
+    float *grads_acts_memory;
     // other run state configuration
-    int batch_size; // the batch size (B) of current forward pass
-    int seq_len; // the sequence length (T) of current forward pass
-    int* inputs; // the input tokens for the current forward pass
-    int* targets; // the target tokens for the current forward pass
-    float mean_loss; // after a forward pass with targets, will be populated with the mean loss
-    float* cpu_losses; // CPU buffer to copy the losses to, allocated with cudaMallocHost
+    int batch_size;    // the batch size (B) of current forward pass
+    int seq_len;       // the sequence length (T) of current forward pass
+    int *inputs;       // the input tokens for the current forward pass
+    int *targets;      // the target tokens for the current forward pass
+    float mean_loss;   // after a forward pass with targets, will be populated with the mean loss
+    float *cpu_losses; // CPU buffer to copy the losses to, allocated with cudaMallocHost
 } GPT2;
 
-void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
+void gpt2_build_from_checkpoint(GPT2 *model, const char *checkpoint_path)
+{
 
     // read in model from a checkpoint file
     FILE *model_file = fopenCheck(checkpoint_path, "rb");
     int model_header[256];
     freadCheck(model_header, sizeof(int), 256, model_file);
-    if (model_header[0] != 20240326) { fprintf(stderr, "Bad magic model file\n"); exit(EXIT_FAILURE); }
-    if (model_header[1] != 3) {
+    if (model_header[0] != 20240326)
+    {
+        fprintf(stderr, "Bad magic model file\n");
+        exit(EXIT_FAILURE);
+    }
+    if (model_header[1] != 3)
+    {
         // was bumped from 1 -> 3 to incorporate the padded vocab size
         fprintf(stderr, "Bad version in model file\n");
         fprintf(stderr, "---> HINT: try to re-run `python train_gpt2.py`\n");
@@ -1188,7 +1304,8 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
 
     // count the number of parameters
     size_t num_parameters = 0;
-    for (size_t i = 0; i < NUM_PARAMETER_TENSORS; i++) {
+    for (size_t i = 0; i < NUM_PARAMETER_TENSORS; i++)
+    {
         num_parameters += model->param_sizes[i];
     }
     model->num_parameters = num_parameters;
@@ -1197,7 +1314,7 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
     model->params_memory = malloc_and_point_parameters(&model->params, model->param_sizes, 1);
 
     // read in all the parameters from file and copy them to device
-    float* params_memory_cpu = (float*)mallocCheck(num_parameters * sizeof(float));
+    float *params_memory_cpu = (float *)mallocCheck(num_parameters * sizeof(float));
     freadCheck(params_memory_cpu, sizeof(float), num_parameters, model_file);
     cudaCheck(cudaMemcpy(model->params_memory, params_memory_cpu, num_parameters * sizeof(float), cudaMemcpyHostToDevice));
     free(params_memory_cpu);
@@ -1217,11 +1334,13 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
     model->mean_loss = -1.0f; // -1.0f will designate no loss
 }
 
-void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
+void gpt2_forward(GPT2 *model, int *inputs, int *targets, int B, int T)
+{
     // targets are optional and could be NULL
 
     // ensure the model was initialized or error out
-    if (model->params_memory == NULL) {
+    if (model->params_memory == NULL)
+    {
         printf("Error: model was not initialized properly.\n");
         exit(EXIT_FAILURE);
     }
@@ -1234,40 +1353,46 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
     int C = model->config.channels;
 
     // validate inputs, all indices must be in the range [0, V)
-    for(int i = 0; i < B * T; i++) {
+    for (int i = 0; i < B * T; i++)
+    {
         assert(0 <= inputs[i] && inputs[i] < V);
-        if (targets != NULL) {
+        if (targets != NULL)
+        {
             assert(0 <= targets[i] && targets[i] < V);
         }
     }
 
     // allocate space for all the activations if needed (done here, lazily)
-    if(model->acts_memory == NULL) {
+    if (model->acts_memory == NULL)
+    {
         // record the current B,T as well
         model->batch_size = B;
         model->seq_len = T;
         // and now allocate the space
         fill_in_activation_sizes(model->act_sizes, B, T, model->config);
         size_t num_activations = 0;
-        for (size_t i = 0; i < NUM_ACTIVATION_TENSORS; i++) {
+        for (size_t i = 0; i < NUM_ACTIVATION_TENSORS; i++)
+        {
             num_activations += model->act_sizes[i];
         }
         model->num_activations = num_activations;
         model->acts_memory = malloc_and_point_activations(&model->acts, model->act_sizes);
         printf("allocated %zu MiB for activations\n", (num_activations * sizeof(float)) >> 20); // >> 20 is /(1024*1024)
         // also create memory for caching inputs and targets
-        cudaCheck(cudaMalloc((void**)&model->inputs, B * T * sizeof(int)));
-        cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
-        cudaCheck(cudaMallocHost((void**)&model->cpu_losses, B * T * sizeof(float)));
+        cudaCheck(cudaMalloc((void **)&model->inputs, B * T * sizeof(int)));
+        cudaCheck(cudaMalloc((void **)&model->targets, B * T * sizeof(int)));
+        cudaCheck(cudaMallocHost((void **)&model->cpu_losses, B * T * sizeof(float)));
 
-        //FP16 conversion buffer allocations
-        cudaCheck(cudaMalloc((void**)&activation_to_FP16_buffer, B * T * 4 * C * sizeof(half)));
-        cudaCheck(cudaMalloc((void**)&weights_to_FP16_buffer, Vp * C * sizeof(half)));
-
-    } else {
+        // FP16 conversion buffer allocations
+        cudaCheck(cudaMalloc((void **)&activation_to_FP16_buffer, B * T * 4 * C * sizeof(half)));
+        cudaCheck(cudaMalloc((void **)&weights_to_FP16_buffer, Vp * C * sizeof(half)));
+    }
+    else
+    {
         // validate B,T is consistent with how we've allocated the memory before
         // in principle we could get more clever here in the future, for now this is safest
-        if (B != model->batch_size || T != model->seq_len) {
+        if (B != model->batch_size || T != model->seq_len)
+        {
             printf("Model: B=%d T=%d, Desired: B=%d T=%d\n", model->batch_size, model->seq_len, B, T);
             exit(EXIT_FAILURE);
         }
@@ -1275,73 +1400,76 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
 
     // copy inputs/targets to the model
     cudaCheck(cudaMemcpy(model->inputs, inputs, B * T * sizeof(int), cudaMemcpyHostToDevice));
-    if (targets != NULL) {
+    if (targets != NULL)
+    {
         cudaCheck(cudaMemcpy(model->targets, targets, B * T * sizeof(int), cudaMemcpyHostToDevice));
     }
 
     // forward pass
     ParameterTensors params = model->params; // for brevity
     ActivationTensors acts = model->acts;
-    float* residual;
+    float *residual;
     encoder_forward(acts.encoded, model->inputs, params.wte, params.wpe, B, T, C); // encoding goes into residual[0]
 
-    for (int l = 0; l < L; l++) {
+    for (int l = 0; l < L; l++)
+    {
 
-        residual = l == 0 ? acts.encoded : acts.residual3 + (l-1) * B * T * C;
+        residual = l == 0 ? acts.encoded : acts.residual3 + (l - 1) * B * T * C;
 
         // get the pointers of the weights for this layer
-        float* l_ln1w = params.ln1w + l * C;
-        float* l_ln1b = params.ln1b + l * C;
-        float* l_qkvw = params.qkvw + l * 3*C * C;
-        float* l_qkvb = params.qkvb + l * 3*C;
-        float* l_attprojw = params.attprojw + l * C * C;
-        float* l_attprojb = params.attprojb + l * C;
-        float* l_ln2w = params.ln2w + l * C;
-        float* l_ln2b = params.ln2b + l * C;
-        float* l_fcw = params.fcw + l * 4*C * C;
-        float* l_fcb = params.fcb + l * 4*C;
-        float* l_fcprojw = params.fcprojw + l * C * 4*C;
-        float* l_fcprojb = params.fcprojb + l * C;
+        float *l_ln1w = params.ln1w + l * C;
+        float *l_ln1b = params.ln1b + l * C;
+        float *l_qkvw = params.qkvw + l * 3 * C * C;
+        float *l_qkvb = params.qkvb + l * 3 * C;
+        float *l_attprojw = params.attprojw + l * C * C;
+        float *l_attprojb = params.attprojb + l * C;
+        float *l_ln2w = params.ln2w + l * C;
+        float *l_ln2b = params.ln2b + l * C;
+        float *l_fcw = params.fcw + l * 4 * C * C;
+        float *l_fcb = params.fcb + l * 4 * C;
+        float *l_fcprojw = params.fcprojw + l * C * 4 * C;
+        float *l_fcprojb = params.fcprojb + l * C;
 
         // get the pointers of the activations for this layer
-        float* l_ln1 = acts.ln1 + l * B * T * C;
-        float* l_ln1_mean = acts.ln1_mean + l * B * T;
-        float* l_ln1_rstd = acts.ln1_rstd + l * B * T;
-        float* l_qkvr = acts.qkvr + l * B * T * 3*C;
-        float* l_atty = acts.atty + l * B * T * C;
-        float* l_att = acts.att + l * B * NH * T * T;
-        float* l_attproj = acts.attproj + l * B * T * C;
-        float* l_residual2 = acts.residual2 + l * B * T * C;
-        float* l_ln2 = acts.ln2 + l * B * T * C;
-        float* l_ln2_mean = acts.ln2_mean + l * B * T;
-        float* l_ln2_rstd = acts.ln2_rstd + l * B * T;
-        float* l_fch = acts.fch + l * B * T * 4*C;
-        float* l_fch_gelu = acts.fch_gelu + l * B * T * 4*C;
-        float* l_fcproj = acts.fcproj + l * B * T * C;
-        float* l_residual3 = acts.residual3 + l * B * T * C;
+        float *l_ln1 = acts.ln1 + l * B * T * C;
+        float *l_ln1_mean = acts.ln1_mean + l * B * T;
+        float *l_ln1_rstd = acts.ln1_rstd + l * B * T;
+        float *l_qkvr = acts.qkvr + l * B * T * 3 * C;
+        float *l_atty = acts.atty + l * B * T * C;
+        float *l_att = acts.att + l * B * NH * T * T;
+        float *l_attproj = acts.attproj + l * B * T * C;
+        float *l_residual2 = acts.residual2 + l * B * T * C;
+        float *l_ln2 = acts.ln2 + l * B * T * C;
+        float *l_ln2_mean = acts.ln2_mean + l * B * T;
+        float *l_ln2_rstd = acts.ln2_rstd + l * B * T;
+        float *l_fch = acts.fch + l * B * T * 4 * C;
+        float *l_fch_gelu = acts.fch_gelu + l * B * T * 4 * C;
+        float *l_fcproj = acts.fcproj + l * B * T * C;
+        float *l_residual3 = acts.residual3 + l * B * T * C;
         // these are only needed as scratchpads for the forward pass, but
         // need not be stored for backward
-        float* scratch = acts.output;
+        float *scratch = acts.output;
 
         // now do the forward pass
         layernorm_forward(l_ln1, l_ln1_mean, l_ln1_rstd, residual, l_ln1w, l_ln1b, B, T, C);
-        matmul_forward(scratch, l_ln1, l_qkvw, l_qkvb, B, T, C, 3*C);
+        matmul_forward(scratch, l_ln1, l_qkvw, l_qkvb, B, T, C, 3 * C);
         attention_forward(l_atty, l_qkvr, l_att, scratch, B, T, C, NH);
         matmul_forward(l_attproj, l_atty, l_attprojw, l_attprojb, B, T, C, C);
-        residual_forward(l_residual2, residual, l_attproj, B*T*C);
+        residual_forward(l_residual2, residual, l_attproj, B * T * C);
         layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C);
-        matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4*C);
-        gelu_forward(l_fch_gelu, l_fch, B*T*4*C);
-        matmul_forward(l_fcproj, l_fch_gelu, l_fcprojw, l_fcprojb, B, T, 4*C, C);
-        residual_forward(l_residual3, l_residual2, l_fcproj, B*T*C);
+        matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4 * C);
+        gelu_forward(l_fch_gelu, l_fch, B * T * 4 * C);
+        matmul_forward(l_fcproj, l_fch_gelu, l_fcprojw, l_fcprojb, B, T, 4 * C, C);
+        residual_forward(l_residual3, l_residual2, l_fcproj, B * T * C);
     }
 
-    residual = acts.residual3 + (L-1) * B * T * C; // last residual is in residual3
+    residual = acts.residual3 + (L - 1) * B * T * C; // last residual is in residual3
     layernorm_forward(acts.lnf, acts.lnf_mean, acts.lnf_rstd, residual, params.lnfw, params.lnfb, B, T, C);
     matmul_forward(acts.output, acts.lnf, params.wte, NULL, B, T, C, Vp);
 
     // also forward the cross-entropy loss function if we have the targets
-    if (targets != NULL) {
+    if (targets != NULL)
+    {
         // fused classifier: does the forward pass and first part of the backward pass
         // we're passing dlosses = NULL, which will default them to 1.0f/(B*T), i.e. uniform loss
         fused_classifier3(acts.output, acts.losses, NULL, model->targets, B, T, V, Vp);
@@ -1349,31 +1477,45 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         // move the (B,T) losses to CPU
         cudaCheck(cudaMemcpy(model->cpu_losses, acts.losses, B * T * sizeof(float), cudaMemcpyDeviceToHost));
         float mean_loss = 0.0f;
-        for (int i=0; i<B*T; i++) { mean_loss += model->cpu_losses[i]; }
-        mean_loss /= B*T;
+        for (int i = 0; i < B * T; i++)
+        {
+            mean_loss += model->cpu_losses[i];
+        }
+        mean_loss /= B * T;
         model->mean_loss = mean_loss;
-
-    } else {
+    }
+    else
+    {
         // if we don't have targets, we don't have loss
         model->mean_loss = -1.0f;
     }
 }
 
-void gpt2_zero_grad(GPT2 *model) {
-    if (model->grads_acts_memory != NULL) { cudaCheck(cudaMemset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float))); }
-    if (model->grads_memory != NULL) { cudaCheck(cudaMemset(model->grads_memory, 0, model->num_parameters * sizeof(float))); }
+void gpt2_zero_grad(GPT2 *model)
+{
+    if (model->grads_acts_memory != NULL)
+    {
+        cudaCheck(cudaMemset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float)));
+    }
+    if (model->grads_memory != NULL)
+    {
+        cudaCheck(cudaMemset(model->grads_memory, 0, model->num_parameters * sizeof(float)));
+    }
 }
 
-void gpt2_backward(GPT2 *model) {
+void gpt2_backward(GPT2 *model)
+{
 
     // double check we forwarded previously, with targets
-    if (model->mean_loss == -1.0f) {
+    if (model->mean_loss == -1.0f)
+    {
         printf("Error: must forward with targets before backward\n");
         exit(EXIT_FAILURE);
     }
 
     // lazily allocate the memory for gradients of the weights and activations, if needed
-    if (model->grads_memory == NULL) {
+    if (model->grads_memory == NULL)
+    {
         // allocate buffers for weight gradients
         model->grads_memory = malloc_and_point_parameters(&model->grads, model->param_sizes, 1);
         printf("allocated %zu MiB for parameter gradients\n", (model->num_parameters * sizeof(float)) >> 20);
@@ -1386,7 +1528,8 @@ void gpt2_backward(GPT2 *model) {
         // count up and allocate the space
         model->grads_acts_memory = malloc_and_point_backward(&model->grads_acts, bw_act_sizes);
         model->num_grad_acts = 0;
-        for (int i = 0; i < NUM_BACKWARD_TENSORS; i++) {
+        for (int i = 0; i < NUM_BACKWARD_TENSORS; i++)
+        {
             model->num_grad_acts += bw_act_sizes[i];
         }
         printf("allocated %zu MiB for activation gradients\n", (model->num_grad_acts * sizeof(float)) >> 20);
@@ -1415,70 +1558,71 @@ void gpt2_backward(GPT2 *model) {
     // next: backward the classifier matmul
     matmul_backward(grads_acts.bt4c, grads.wte, NULL, acts.output, acts.lnf, params.wte, B, T, C, Vp);
     // backward the final layernorm
-    float* residual = acts.residual3 + (L-1) * B * T * C; // last residual is in residual3
-    float* dresidual = grads_acts.residual3; // the main buffer holding the gradient in the backward pass
+    float *residual = acts.residual3 + (L - 1) * B * T * C; // last residual is in residual3
+    float *dresidual = grads_acts.residual3;                // the main buffer holding the gradient in the backward pass
     layernorm_backward(dresidual, grads.lnfw, grads.lnfb, grads_acts.bt4c, residual, params.lnfw, acts.lnf_mean, acts.lnf_rstd, B, T, C);
 
     // now backward all the layers
-    for (int l = L-1; l >= 0; l--) {
-        residual = l == 0 ? acts.encoded : acts.residual3 + (l-1) * B * T * C;
+    for (int l = L - 1; l >= 0; l--)
+    {
+        residual = l == 0 ? acts.encoded : acts.residual3 + (l - 1) * B * T * C;
 
         // get the pointers of the weights for this layer
-        float* l_ln1w = params.ln1w + l * C;
-        float* l_qkvw = params.qkvw + l * 3*C * C;
-        float* l_attprojw = params.attprojw + l * C * C;
-        float* l_ln2w = params.ln2w + l * C;
-        float* l_fcw = params.fcw + l * 4*C * C;
-        float* l_fcprojw = params.fcprojw + l * C * 4*C;
+        float *l_ln1w = params.ln1w + l * C;
+        float *l_qkvw = params.qkvw + l * 3 * C * C;
+        float *l_attprojw = params.attprojw + l * C * C;
+        float *l_ln2w = params.ln2w + l * C;
+        float *l_fcw = params.fcw + l * 4 * C * C;
+        float *l_fcprojw = params.fcprojw + l * C * 4 * C;
         // get the pointers of the gradients of the weights for this layer
-        float* dl_ln1w = grads.ln1w + l * C;
-        float* dl_ln1b = grads.ln1b + l * C;
-        float* dl_qkvw = grads.qkvw + l * 3*C * C;
-        float* dl_qkvb = grads.qkvb + l * 3*C;
-        float* dl_attprojw = grads.attprojw + l * C * C;
-        float* dl_attprojb = grads.attprojb + l * C;
-        float* dl_ln2w = grads.ln2w + l * C;
-        float* dl_ln2b = grads.ln2b + l * C;
-        float* dl_fcw = grads.fcw + l * 4*C * C;
-        float* dl_fcb = grads.fcb + l * 4*C;
-        float* dl_fcprojw = grads.fcprojw + l * C * 4*C;
-        float* dl_fcprojb = grads.fcprojb + l * C;
+        float *dl_ln1w = grads.ln1w + l * C;
+        float *dl_ln1b = grads.ln1b + l * C;
+        float *dl_qkvw = grads.qkvw + l * 3 * C * C;
+        float *dl_qkvb = grads.qkvb + l * 3 * C;
+        float *dl_attprojw = grads.attprojw + l * C * C;
+        float *dl_attprojb = grads.attprojb + l * C;
+        float *dl_ln2w = grads.ln2w + l * C;
+        float *dl_ln2b = grads.ln2b + l * C;
+        float *dl_fcw = grads.fcw + l * 4 * C * C;
+        float *dl_fcb = grads.fcb + l * 4 * C;
+        float *dl_fcprojw = grads.fcprojw + l * C * 4 * C;
+        float *dl_fcprojb = grads.fcprojb + l * C;
         // get the pointers of the activations for this layer
-        float* l_ln1 = acts.ln1 + l * B * T * C;
-        float* l_ln1_mean = acts.ln1_mean + l * B * T;
-        float* l_ln1_rstd = acts.ln1_rstd + l * B * T;
-        float* l_qkvr = acts.qkvr + l * B * T * 3*C;
-        float* l_atty = acts.atty + l * B * T * C;
-        float* l_att = acts.att + l * B * NH * T * T;
-        float* l_residual2 = acts.residual2 + l * B * T * C;
-        float* l_ln2 = acts.ln2 + l * B * T * C;
-        float* l_ln2_mean = acts.ln2_mean + l * B * T;
-        float* l_ln2_rstd = acts.ln2_rstd + l * B * T;
-        float* l_fch = acts.fch + l * B * T * 4*C;
-        float* l_fch_gelu = acts.fch_gelu + l * B * T * 4*C;
+        float *l_ln1 = acts.ln1 + l * B * T * C;
+        float *l_ln1_mean = acts.ln1_mean + l * B * T;
+        float *l_ln1_rstd = acts.ln1_rstd + l * B * T;
+        float *l_qkvr = acts.qkvr + l * B * T * 3 * C;
+        float *l_atty = acts.atty + l * B * T * C;
+        float *l_att = acts.att + l * B * NH * T * T;
+        float *l_residual2 = acts.residual2 + l * B * T * C;
+        float *l_ln2 = acts.ln2 + l * B * T * C;
+        float *l_ln2_mean = acts.ln2_mean + l * B * T;
+        float *l_ln2_rstd = acts.ln2_rstd + l * B * T;
+        float *l_fch = acts.fch + l * B * T * 4 * C;
+        float *l_fch_gelu = acts.fch_gelu + l * B * T * 4 * C;
         // get the pointers of the gradients of the activations for this layer
         // notice that there is no l *, because we just have a single copy, and keep
         // re-using this memory in every Transformer block as we calculate backward pass
 
         // we need a B x T x C buffer; thankfully, the forward activation for lnf isn't needed anymore,
         // so we can co-opt it here.
-        float* dl_btc = acts.lnf;
-        float* dl_bt4c = grads_acts.bt4c;
-        float* dl_preatt = grads_acts.preatt;
+        float *dl_btc = acts.lnf;
+        float *dl_bt4c = grads_acts.bt4c;
+        float *dl_preatt = grads_acts.preatt;
 
         // re-use scratch buffer of the forward pass
-        float* scratch = acts.output;
+        float *scratch = acts.output;
 
         // backprop this layer
-        matmul_backward(dl_bt4c, dl_fcprojw, dl_fcprojb, dresidual, l_fch_gelu, l_fcprojw, B, T, 4*C, C);
-        gelu_backward(dl_bt4c, l_fch, dl_bt4c, B*T*4*C);
+        matmul_backward(dl_bt4c, dl_fcprojw, dl_fcprojb, dresidual, l_fch_gelu, l_fcprojw, B, T, 4 * C, C);
+        gelu_backward(dl_bt4c, l_fch, dl_bt4c, B * T * 4 * C);
         matmul_backward(dl_btc, dl_fcw, dl_fcb, dl_bt4c, l_ln2, l_fcw, B, T, C, 4 * C);
         // layernorm backward does += to the dresidual, so it correctly accumulates grad from the MLP block above
         layernorm_backward(dresidual, dl_ln2w, dl_ln2b, dl_btc, l_residual2, l_ln2w, l_ln2_mean, l_ln2_rstd, B, T, C);
         matmul_backward(dl_btc, dl_attprojw, dl_attprojb, dresidual, l_atty, l_attprojw, B, T, C, C);
         // we more B x T x (4)C buffers. l_atty and l_fch aren't needed anymore at this point, so reuse their memory
-        float* buffer_a = l_atty;
-        float* buffer_b = l_fch;        // this is B x T x 4C, so even larger than what we need
+        float *buffer_a = l_atty;
+        float *buffer_b = l_fch; // this is B x T x 4C, so even larger than what we need
 
         attention_backward(dl_bt4c, buffer_b, dl_preatt, scratch, buffer_a, dl_btc, l_qkvr, l_att, B, T, C, NH);
         matmul_backward(dl_btc, dl_qkvw, dl_qkvb, dl_bt4c, l_ln1, l_qkvw, B, T, C, 3 * C);
@@ -1488,13 +1632,15 @@ void gpt2_backward(GPT2 *model) {
     encoder_backward(grads.wte, grads.wpe, dresidual, model->inputs, B, T, C);
 }
 
-void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, float eps, float weight_decay, int t) {
+void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, float eps, float weight_decay, int t)
+{
     // reference: https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html
 
     // lazily allocate the memory for m_memory and v_memory
-    if (model->m_memory == NULL) {
-        cudaCheck(cudaMalloc((void**)&model->m_memory, model->num_parameters * sizeof(float)));
-        cudaCheck(cudaMalloc((void**)&model->v_memory, model->num_parameters * sizeof(float)));
+    if (model->m_memory == NULL)
+    {
+        cudaCheck(cudaMalloc((void **)&model->m_memory, model->num_parameters * sizeof(float)));
+        cudaCheck(cudaMalloc((void **)&model->v_memory, model->num_parameters * sizeof(float)));
         cudaCheck(cudaMemset(model->m_memory, 0, model->num_parameters * sizeof(float)));
         cudaCheck(cudaMemset(model->v_memory, 0, model->num_parameters * sizeof(float)));
         printf("allocated %zu MiB for AdamW optimizer state m\n", (model->num_parameters * sizeof(float)) >> 20);
@@ -1511,7 +1657,8 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
     cudaCheck(cudaGetLastError());
 }
 
-void gpt2_free(GPT2 *model) {
+void gpt2_free(GPT2 *model)
+{
     cudaCheck(cudaFree(model->params_memory));
     cudaCheck(cudaFree(model->grads_memory));
     cudaCheck(cudaFree(model->m_memory));
@@ -1532,30 +1679,36 @@ void gpt2_free(GPT2 *model) {
 
 #define GPT2_EOT 50256
 
-unsigned int random_u32(unsigned long long *state) {
+unsigned int random_u32(unsigned long long *state)
+{
     // xorshift rng: https://en.wikipedia.org/wiki/Xorshift#xorshift.2A
     *state ^= *state >> 12;
     *state ^= *state << 25;
     *state ^= *state >> 27;
     return (*state * 0x2545F4914F6CDD1Dull) >> 32;
 }
-float random_f32(unsigned long long *state) { // random float32 in [0,1)
+float random_f32(unsigned long long *state)
+{ // random float32 in [0,1)
     return (random_u32(state) >> 8) / 16777216.0f;
 }
 
-int sample_softmax(const float* logits, int n, float coin) {
+int sample_softmax(const float *logits, int n, float coin)
+{
     // sample index from logits (converted to probabilities using softmax)
     // coin is a random number in [0, 1), usually from random_f32()
     double norm = 0;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++)
+    {
         norm += expf(logits[i]);
     }
     // instead of dividing all exp(logits), we can just multiply coin.
     coin *= norm;
     float cdf = 0.0f;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++)
+    {
         cdf += expf(logits[i]);
-        if (coin < cdf) {
+        if (coin < cdf)
+        {
             return i;
         }
     }
@@ -1565,38 +1718,55 @@ int sample_softmax(const float* logits, int n, float coin) {
 // ----------------------------------------------------------------------------
 // Logger lite, will probably grow/change some over time
 
-typedef struct {
+typedef struct
+{
     FILE *logfile;
     int flush_every; // every how many steps to flush the log
 } Logger;
 
-void logger_init(Logger *logger, const char *filename) {
+void logger_init(Logger *logger, const char *filename)
+{
     logger->flush_every = 20;
     logger->logfile = NULL;
-    if (filename != NULL) { logger->logfile = fopenCheck(filename, "w"); }
+    if (filename != NULL)
+    {
+        logger->logfile = fopenCheck(filename, "w");
+    }
 }
 
-void logger_log_val(Logger *logger, int step, float val_loss) {
-    if (logger->logfile != NULL) {
+void logger_log_val(Logger *logger, int step, float val_loss)
+{
+    if (logger->logfile != NULL)
+    {
         fprintf(logger->logfile, "s:%d tel:%.4f\n", step, val_loss);
     }
 }
 
-void logger_log_train(Logger *logger, int step, float train_loss) {
-    if (logger->logfile != NULL) {
+void logger_log_train(Logger *logger, int step, float train_loss)
+{
+    if (logger->logfile != NULL)
+    {
         fprintf(logger->logfile, "s:%d trl:%.4f\n", step, train_loss);
-        if (step % 10 == 0) { fflush(logger->logfile); }
+        if (step % 10 == 0)
+        {
+            fflush(logger->logfile);
+        }
     }
 }
 
-void logger_free(Logger *logger) {
-    if (logger->logfile != NULL) { fclose(logger->logfile); }
+void logger_free(Logger *logger)
+{
+    if (logger->logfile != NULL)
+    {
+        fclose(logger->logfile);
+    }
 }
 
 // ----------------------------------------------------------------------------
 // CLI, poor man's argparse
 
-void error_usage() {
+void error_usage()
+{
     fprintf(stderr, "Usage:   ./train_gpt2fp32cu [options]\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -i <string> train data filename pattern (default = dev/data/tinyshakespeare/tiny_shakespeare_train.bin)\n");
@@ -1614,35 +1784,79 @@ void error_usage() {
 
 // ----------------------------------------------------------------------------
 // main training loop
-int main(int argc, char *argv[]) {
+int main(int argc, char *argv[])
+{
 
     // read in the (optional) command line arguments
-    const char* train_data_pattern = "dev/data/tinyshakespeare/tiny_shakespeare_train.bin";
-    const char* val_data_pattern = "dev/data/tinyshakespeare/tiny_shakespeare_val.bin";
-    const char* output_log_file = NULL;
-    int B = 4; // batch size
+    const char *train_data_pattern = "dev/data/tinyshakespeare/tiny_shakespeare_train.bin";
+    const char *val_data_pattern = "dev/data/tinyshakespeare/tiny_shakespeare_val.bin";
+    const char *output_log_file = NULL;
+    int B = 4;    // batch size
     int T = 1024; // sequence length max
     float learning_rate = 3e-4f;
     int val_loss_every = 20; // every how many steps do we eval validation loss?
-    int val_max_steps = 20; // how many batches max do we eval for validation loss?
-    int sample_every = 20; // every how many steps to do inference?
-    int genT = 64; // number of steps of inference we will do
-    for (int i = 1; i < argc; i+=2) {
-        if (i + 1 >= argc) { error_usage(); } // must have arg after flag
-        if (argv[i][0] != '-') { error_usage(); } // must start with dash
-        if (strlen(argv[i]) != 2) { error_usage(); } // must be -x (one dash, one letter)
+    int val_max_steps = 20;  // how many batches max do we eval for validation loss?
+    int sample_every = 20;   // every how many steps to do inference?
+    int genT = 64;           // number of steps of inference we will do
+    for (int i = 1; i < argc; i += 2)
+    {
+        if (i + 1 >= argc)
+        {
+            error_usage();
+        } // must have arg after flag
+        if (argv[i][0] != '-')
+        {
+            error_usage();
+        } // must start with dash
+        if (strlen(argv[i]) != 2)
+        {
+            error_usage();
+        } // must be -x (one dash, one letter)
         // read in the args
-        if (argv[i][1] == 'i') { train_data_pattern = argv[i+1]; }
-        else if (argv[i][1] == 'j') { val_data_pattern = argv[i+1]; }
-        else if (argv[i][1] == 'o') { output_log_file = argv[i+1]; }
-        else if (argv[i][1] == 'b') { B = atoi(argv[i+1]); }
-        else if (argv[i][1] == 't') { T = atoi(argv[i+1]); }
-        else if (argv[i][1] == 'l') { learning_rate = atof(argv[i+1]); }
-        else if (argv[i][1] == 'v') { val_loss_every = atoi(argv[i+1]); }
-        else if (argv[i][1] == 'm') { val_max_steps = atoi(argv[i+1]); }
-        else if (argv[i][1] == 's') { sample_every = atoi(argv[i+1]); }
-        else if (argv[i][1] == 'g') { genT = atoi(argv[i+1]); }
-        else { error_usage(); }
+        if (argv[i][1] == 'i')
+        {
+            train_data_pattern = argv[i + 1];
+        }
+        else if (argv[i][1] == 'j')
+        {
+            val_data_pattern = argv[i + 1];
+        }
+        else if (argv[i][1] == 'o')
+        {
+            output_log_file = argv[i + 1];
+        }
+        else if (argv[i][1] == 'b')
+        {
+            B = atoi(argv[i + 1]);
+        }
+        else if (argv[i][1] == 't')
+        {
+            T = atoi(argv[i + 1]);
+        }
+        else if (argv[i][1] == 'l')
+        {
+            learning_rate = atof(argv[i + 1]);
+        }
+        else if (argv[i][1] == 'v')
+        {
+            val_loss_every = atoi(argv[i + 1]);
+        }
+        else if (argv[i][1] == 'm')
+        {
+            val_max_steps = atoi(argv[i + 1]);
+        }
+        else if (argv[i][1] == 's')
+        {
+            sample_every = atoi(argv[i + 1]);
+        }
+        else if (argv[i][1] == 'g')
+        {
+            genT = atoi(argv[i + 1]);
+        }
+        else
+        {
+            error_usage();
+        }
     }
     printf("+-----------------------+----------------------------------------------------+\n");
     printf("| Parameter             | Value                                              |\n");
@@ -1692,9 +1906,12 @@ int main(int argc, char *argv[]) {
     DataLoader train_loader, val_loader;
     dataloader_init(&train_loader, train_data_pattern, B, T, 0, 1, 1);
     dataloader_init(&val_loader, val_data_pattern, B, T, 0, 1, 0);
-    int train_num_batches = train_loader.num_tokens / (B*T); // let's do 1 epoch by default for now
-    int val_num_batches = val_loader.num_tokens / (B*T);
-    if (val_num_batches > val_max_steps) { val_num_batches = val_max_steps; }
+    int train_num_batches = train_loader.num_tokens / (B * T); // let's do 1 epoch by default for now
+    int val_num_batches = val_loader.num_tokens / (B * T);
+    if (val_num_batches > val_max_steps)
+    {
+        val_num_batches = val_max_steps;
+    }
     printf("| train_num_batches     | %-50d |\n", train_num_batches);
     printf("| val_num_batches       | %-50d |\n", val_num_batches);
     printf("+-----------------------+----------------------------------------------------+\n");
@@ -1712,20 +1929,23 @@ int main(int argc, char *argv[]) {
 
     // some memory for generating samples from the model
     unsigned long long rng_state = 1337;
-    int* gen_tokens = (int*)mallocCheck(B * T * sizeof(int));
-    float* cpu_logits = (float*)mallocCheck(model.config.vocab_size * sizeof(float));
+    int *gen_tokens = (int *)mallocCheck(B * T * sizeof(int));
+    float *cpu_logits = (float *)mallocCheck(model.config.vocab_size * sizeof(float));
 
     // train
     struct timespec start, end;
     double total_sum_iteration_time_s = 0.0;
-    for (int step = 0; step <= train_num_batches; step++) {
+    for (int step = 0; step <= train_num_batches; step++)
+    {
         int last_step = step == train_num_batches;
 
         // once in a while estimate the validation loss
-        if (step % val_loss_every == 0 || last_step) {
+        if (step % val_loss_every == 0 || last_step)
+        {
             float val_loss = 0.0f;
             dataloader_reset(&val_loader);
-            for (int i = 0; i < val_num_batches; i++) {
+            for (int i = 0; i < val_num_batches; i++)
+            {
                 dataloader_next_batch(&val_loader);
                 gpt2_forward(&model, val_loader.inputs, val_loader.targets, B, T);
                 val_loss += model.mean_loss;
@@ -1736,14 +1956,17 @@ int main(int argc, char *argv[]) {
         }
 
         // once in a while do model inference to print generated text
-        if (step > 0 && step % sample_every == 0 || last_step) {
+        if (step > 0 && step % sample_every == 0 || last_step)
+        {
             // fill up gen_tokens with the GPT2_EOT, which kicks off the generation
-            for(int i = 0; i < B * T; ++i) {
+            for (int i = 0; i < B * T; ++i)
+            {
                 gen_tokens[i] = GPT2_EOT;
             }
             // now sample from the model autoregressively
             printf("generating:\n---\n");
-            for (int t = 1; t < genT; t++) {
+            for (int t = 1; t < genT; t++)
+            {
                 // note that inference is very wasteful here because for each token
                 // we re-calculate the forward pass for all of (B,T) positions from scratch
                 // but the inference here is just for sanity checking anyway
@@ -1753,17 +1976,20 @@ int main(int argc, char *argv[]) {
                 // we're in principle running B "inference streams" in parallel here
                 // only using position 0 because it's a bit faster (copy less probs from GPU -> CPU)
                 // get the V-dimensional vector probs[0, t-1, :]
-                float* logits = model.acts.output + (t - 1) * model.config.padded_vocab_size;
+                float *logits = model.acts.output + (t - 1) * model.config.padded_vocab_size;
                 // move probs back to CPU and sample (note we only move the first vocab_size logits, ignoring the padding)
                 cudaCheck(cudaMemcpy(cpu_logits, logits, model.config.vocab_size * sizeof(float), cudaMemcpyDeviceToHost));
                 float coin = random_f32(&rng_state);
                 int next_token = sample_softmax(cpu_logits, model.config.vocab_size, coin);
                 gen_tokens[t] = next_token;
                 // print the generated token, either using the Tokenizer or a fallback
-                if (tokenizer.init_ok) {
-                    const char* token_str = tokenizer_decode(&tokenizer, next_token);
+                if (tokenizer.init_ok)
+                {
+                    const char *token_str = tokenizer_decode(&tokenizer, next_token);
                     safe_printf(token_str);
-                } else {
+                }
+                else
+                {
                     // fall back to printing the token id
                     printf("%d ", next_token);
                 }
@@ -1776,7 +2002,10 @@ int main(int argc, char *argv[]) {
         // but also after the very last iteration. so we loop for step <= train_num_batches
         // instead of just < train_num_batches (one extra due to <=), only to do
         // the validation/sampling one last time, and then we break right here as we're done.
-        if (last_step) { break; }
+        if (last_step)
+        {
+            break;
+        }
 
         // do a training step
         clock_gettime(CLOCK_MONOTONIC, &start);
@@ -1784,7 +2013,7 @@ int main(int argc, char *argv[]) {
         gpt2_forward(&model, train_loader.inputs, train_loader.targets, B, T);
         gpt2_zero_grad(&model);
         gpt2_backward(&model);
-        gpt2_update(&model, learning_rate, 0.9f, 0.999f, 1e-8f, 0.0f, step+1);
+        gpt2_update(&model, learning_rate, 0.9f, 0.999f, 1e-8f, 0.0f, step + 1);
         cudaCheck(cudaDeviceSynchronize()); // finish all CUDA work to get correct precise timings
         clock_gettime(CLOCK_MONOTONIC, &end);
         double time_elapsed_s = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
