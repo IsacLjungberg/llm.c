@@ -554,24 +554,39 @@ __device__ inline float lerp(float start, float end, float weight)
     return fma(weight, end, fma(-weight, start, start));
 }
 
-__global__ void adamw_kernel2(float *params_memory, float *grads_memory, float *m_memory, float *v_memory, long num_parameters,
-                              float learning_rate, float beta1, float beta2, float beta1_correction, float beta2_correction, float eps, float weight_decay)
+__global__ void adamw_kernel2(float4 *__restrict__ params_memory, const float4 *__restrict__ grads_memory,
+                              float4 *__restrict__ m_memory, float4 *__restrict__ v_memory,
+                              long num4_parameters, float learning_rate, float beta1, float beta2,
+                              float inv_beta1_correction, float inv_beta2_correction, float eps, float weight_decay)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= num_parameters)
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    if (i >= num4_parameters)
         return; // guard
-    float grad = grads_memory[i];
-    float m = m_memory[i];
-    float v = v_memory[i];
-    // update the first moment (momentum)
-    m = lerp(grad, m, beta1);
+    float4 params = params_memory[i];
+    float4 grad = grads_memory[i];
+    float4 m = m_memory[i];
+    float4 v = v_memory[i];
+
+    float *paramsp = &params.x, *gradp = &grad.x, *mp = &m.x, *vp = &v.x;
+
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+    {
+        // update the first moment (momentum)
+        float mk = lerp(gradp[k], mp[k], beta1);
+        mp[k] = mk;
+        // update the second moment (RMSprop)
+        float vk = lerp(gradp[k] * gradp[k], vp[k], beta2);
+        vp[k] = vk;
+
+        mk *= inv_beta1_correction; // m_hat
+        vk *= inv_beta2_correction; // v_hat
+        paramsp[k] -= learning_rate * (mk / (sqrtf(vk) + eps) + weight_decay * paramsp[k]);
+    }
+
+    params_memory[i] = params;
     m_memory[i] = m;
-    // update the second moment (RMSprop)
-    v = lerp(grad * grad, v, beta2);
     v_memory[i] = v;
-    m /= beta1_correction; // m_hat
-    v /= beta2_correction; // v_hat
-    params_memory[i] -= learning_rate * (m / (sqrtf(v) + eps) + weight_decay * params_memory[i]);
 }
 
 struct SoftmaxParams
@@ -680,97 +695,18 @@ __global__ void fused_classifier_kernel3(float *logits, float *losses, float *pr
     }
 }
 
-__device__ float4 ld_vec(const float *address)
+__global__ void matmul_forward_bias_kernel(
+    float *out,
+    const float *bias,
+    int BT,
+    int OC)
 {
-    return *reinterpret_cast<const float4 *>(address);
-}
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
 
-__device__ void st_vec(float *address, float4 val)
-{
-    *reinterpret_cast<float4 *>(address) = val;
-}
-
-__global__ void __launch_bounds__(16 * 16, 2) matmul_forward_kernel4(float *out,
-                                                                     const float *inp, const float *weight, const float *bias,
-                                                                     int C, int OC)
-{
-    // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
-    // inp is (B,T,C), weight is (OC, C), bias is (OC)
-    // each thread handles 8x8 elements; each block 128 by 128 elements.
-    int oc = 8 * (blockIdx.y * blockDim.y + threadIdx.y);
-
-    // buffers to cache chunks of the input matrices
-    __shared__ float lhs_s[128][32];
-    __shared__ float rhs_s[128][32];
-
-    // adjust our pointers for the current block
-    inp += 128 * blockIdx.x * C;
-    weight += 128 * blockIdx.y * C;
-    out += 128 * blockIdx.x * OC + 128 * blockIdx.y;
-
-    float vals[8][8] = {};
-    if (bias != NULL)
+    if (idx < BT * OC)
     {
-        for (int i = 0; i < 8; i++)
-        {
-            for (int j = 0; j < 8; j += 4)
-            {
-                float4 b = ld_vec(bias + oc + j);
-                vals[i][j + 0] = b.x;
-                vals[i][j + 1] = b.y;
-                vals[i][j + 2] = b.z;
-                vals[i][j + 3] = b.w;
-            }
-        }
-    }
-
-    int si_start = 4 * (16 * threadIdx.y + threadIdx.x);
-    for (int so = 0; so < C; so += 32)
-    {
-        __syncthreads();
-        int xmod8 = threadIdx.x % 8;
-        int xby8 = threadIdx.x / 8;
-        int xo = 4 * xmod8;
-        for (int y = 2 * threadIdx.y + xby8; y < 128; y += 32)
-        {
-            st_vec(&lhs_s[y][xo], ld_vec(inp + y * C + so + xo));
-            st_vec(&rhs_s[y][xo], ld_vec(weight + y * C + so + xo));
-        }
-        __syncthreads();
-
-        for (int si = si_start; si < si_start + 32; si += 4)
-        {
-            float4 rhs[8];
-            for (int u = 0; u < 8; ++u)
-            {
-                rhs[u] = ld_vec(&rhs_s[u + 8 * threadIdx.y][si % 32]);
-            }
-
-            for (int ii = 0; ii < 8; ++ii)
-            {
-                float4 lhs = ld_vec(&lhs_s[ii + 8 * threadIdx.x][si % 32]);
-                for (int ji = 0; ji < 8; ++ji)
-                {
-                    vals[ii][ji] += lhs.x * rhs[ji].x;
-                    vals[ii][ji] += lhs.y * rhs[ji].y;
-                    vals[ii][ji] += lhs.z * rhs[ji].z;
-                    vals[ii][ji] += lhs.w * rhs[ji].w;
-                }
-            }
-        }
-    }
-
-    for (int i = 0; i < 8; ++i)
-    {
-        for (int j = 0; j < 8; j += 4)
-        {
-            float4 result;
-            result.x = vals[i][j + 0];
-            result.y = vals[i][j + 1];
-            result.z = vals[i][j + 2];
-            result.w = vals[i][j + 3];
-            st_vec(out + (8 * threadIdx.x + i) * OC + 8 * threadIdx.y + j, result);
-        }
+        int oc = idx % OC;
+        out[idx] += bias[oc];
     }
 }
 
@@ -818,12 +754,18 @@ void matmul_forward(float *out,
 {
     // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
     // inp is (B,T,C), weight is (OC, C), bias is (OC)
-    int sqrt_block_size = 16;
+    float one = 1.0f;
+    float zero = 0.0f;
 
-    dim3 gridDim(CEIL_DIV(B * T, 8 * sqrt_block_size), CEIL_DIV(OC, 8 * sqrt_block_size));
-    dim3 blockDim(sqrt_block_size, sqrt_block_size);
-    matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
-    cudaCheck(cudaGetLastError());
+    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, OC, B * T, C, &one, weight, C, inp, C, &zero, out, OC));
+    // forward to bias, if given, does a +=
+    if (bias != NULL)
+    {
+        const int block_size = 256;
+        const int grid_size = CEIL_DIV(OC, block_size);
+        matmul_forward_bias_kernel<<<grid_size, block_size>>>(out, bias, B * T, OC);
+        cudaCheck(cudaGetLastError());
+    }
 }
 
 void attention_forward(float *out, float *qkvr, float *att,
@@ -1600,11 +1542,12 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
     }
 
     int block_size = 512;
-    int num_blocks = CEIL_DIV(model->num_parameters, block_size);
-    float beta1_correction = 1.0f - powf(beta1, t);
-    float beta2_correction = 1.0f - powf(beta2, t);
-    adamw_kernel2<<<num_blocks, block_size>>>(model->params_memory, model->grads_memory, model->m_memory, model->v_memory,
-                                              model->num_parameters,
+    int num_blocks = CEIL_DIV(model->num_parameters / 4, block_size);
+    float beta1_correction = 1 / (1.0f - powf(beta1, t));
+    float beta2_correction = 1 / (1.0f - powf(beta2, t));
+    adamw_kernel2<<<num_blocks, block_size>>>((float4 *)model->params_memory, (float4 *)model->grads_memory,
+                                              (float4 *)model->m_memory, (float4 *)model->v_memory,
+                                              model->num_parameters / 4,
                                               learning_rate, beta1, beta2, beta1_correction, beta2_correction, eps, weight_decay);
     cudaCheck(cudaGetLastError());
 }
